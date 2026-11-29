@@ -89,7 +89,8 @@ func Run(currentVersion string) error {
 	fmt.Printf("  下载 %s（%.1f MB）\n", pkg.Name, float64(pkg.Size)/(1<<20))
 	data, err := get(pkg.URL)
 	if err != nil {
-		return fmt.Errorf("下载 %s 失败：%w", pkg.Name, err)
+		return fmt.Errorf("下载 %s 失败：%w（网络受限连不上 github.com 时，"+
+			"可在配置里用 UPDATE_API 指到自建 Gitea 的 release 接口）", pkg.Name, err)
 	}
 	if sums != nil {
 		if err := verify(data, pkg.Name, sums.URL); err != nil {
@@ -113,7 +114,7 @@ func Run(currentVersion string) error {
 	if runtime.GOOS != "windows" {
 		fmt.Println("提示：若由 systemd 管理，需重启服务后生效（如 systemctl restart go-shell）")
 	} else {
-		fmt.Println("提示：重新打开终端后生效")
+		fmt.Println("提示：重新打开终端后生效；旧二进制改名为 go-shell.exe.old，下次更新时自动清理")
 	}
 	return nil
 }
