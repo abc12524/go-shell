@@ -36,8 +36,9 @@ var exampleConfig string
 var version = "v0.1.8"
 
 // usageText 带版本号的帮助文本：正文统一放在 chat.UsageText，版本号只在入口注入。
+// 末尾统一补一个换行：帮助都用 fmt.Print 输出，不带换行的话提示符会粘在最后一行。
 func usageText() string {
-	return "go-shell " + version + "\n\n" + chat.UsageText
+	return "go-shell " + version + "\n\n" + strings.TrimRight(chat.UsageText, "\n") + "\n"
 }
 
 // pullConfigFlag 预扫描 -c/--config 指定配置文件（支持 `-c 路径` 与 `-c=路径`），
