@@ -22,6 +22,7 @@ import (
 	"go-shell/internal/console"
 	"go-shell/internal/events"
 	"go-shell/internal/llm"
+	"go-shell/internal/selfupdate"
 	"go-shell/internal/server"
 )
 
@@ -86,6 +87,15 @@ func main() {
 		t := events.NewTerminal()
 		events.Warning(t, errMsg, "")
 		os.Exit(1)
+	}
+
+	// -u/--update：自更新到最新 Release（不改配置、不进对话）
+	if opts.Update {
+		if err := selfupdate.Run(version); err != nil {
+			fmt.Fprintf(os.Stderr, "更新失败：%v\n", err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	// -h/--host：远程客户端模式（引擎在远端，本终端只做渲染）

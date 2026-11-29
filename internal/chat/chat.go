@@ -24,6 +24,7 @@ import (
 // Options 一次对话的运行参数（CLI 解析 / server 请求体共用）
 type Options struct {
 	New          bool
+	Update       bool // -u/--update：自更新到最新 Release
 	SessionID    string
 	ListSessions bool
 	APIKey       string
@@ -49,6 +50,8 @@ const UsageText = `使用方法：go-shell [选项] [问题]
   -k, --key <key>    → 覆盖 DEEPSEEK_API_KEY，并写回配置文件
   -m, --model <name> → 覆盖 DEEPSEEK_MODEL，并写回配置文件
   -c, --config <路径> → 指定配置文件（默认 ~/.config/go-shell/go.config）
+  -u, --update → 检查并更新到最新 Release（下载本平台的包，校验后替换二进制）
+                     源默认 GitHub；内网可用 UPDATE_API 指到自建 Gitea 的 release 接口
   -h, --host [别名|地址] → 远程客户端模式：连远端 go-shell server，本终端输出
                      别名来自配置 REMOTE_HOSTS，也可直接写 192.168.30.181:8018；
                      不带值用默认远程（REMOTE_HOST）。-n/-s/-S/-I/-D 同样发到远端
@@ -138,6 +141,9 @@ func ParseArgs(argv []string) (*Options, string) {
 			} else {
 				return opts, "-m/--model 需要指定模型名"
 			}
+		case "-u", "--update":
+			opts.Update = true
+			i++
 		default:
 			questionParts = append(questionParts, a)
 			i++

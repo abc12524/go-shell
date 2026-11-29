@@ -26,6 +26,7 @@ cp .env.example .env          # 首次：填 API Key 等
 ./go-shell -I / -I <名称> / -D <名称>   # 远程 skill 列表 / 安装 / 删除
 ./go-shell -k <key> / -m <model>        # 改 API Key / 模型，写回当前配置文件
 ./go-shell -c /path/to/.env server      # 启动 API
+./go-shell -u                  # 自更新：查最新 Release → 下载本平台包 → 校验 → 替换自身
 ./go-shell -h nuc5 "你好"       # 连 nuc5，内容在本终端输出
 ```
 
@@ -61,6 +62,8 @@ Windows 同为 `%USERPROFILE%\.config\go-shell`。配置模板 `//go:embed` 在�
 - 计费：DeepSeek / OpenCode Go 峰谷单价、费用与余额查询（`BALANCE_URL` 留空走官方
   `/user/balance` + API Key；配了则查自建网关的 `/api/balance`，无需 Key）
 - 远程客户端：`-h 别名` 连远端，SSE 事件还原成本地终端渲染，与本地同一套事件协议
+- 自更新：`-u/--update` 查最新 Release → 下载本平台的包 → sha256 校验 → 原地替换自身
+  （源默认 GitHub，内网用 `UPDATE_API` 指到 Gitea）
 
 ## 配置（.env）
 
@@ -93,6 +96,20 @@ BALANCE_URL=               # 余额接口基址（留空=用 Key 查官方 /user
 ```
 
 其余项（API Key、模型、OpenViking、MySQL、工具轮数等）见 `.env.example`。
+
+## 自更新（`-u`）
+
+`go-shell -u`：查最新 Release → 挑本平台资产（linux amd64/arm64/armv7、windows amd64）→
+下载并用 `checksums.txt` 校验 sha256 → 解压 → 原地替换当前二进制。
+
+- Release 源默认 GitHub latest；内网把 `UPDATE_API` 指到 Gitea：
+  `http://192.168.30.181:3000/api/v1/repos/hollow/go-shell/releases?limit=1`
+  （GitHub 的单对象与 Gitea 的数组两种返回都认）
+- 目标主机是私网/环回时自动绕过 `HTTP_PROXY`——本机常驻代理时，Gitea 请求会被塞进代理而失败
+- 替换：Windows 不能覆盖运行中的 exe，先把旧文件改名 `.old` 再换新；
+  Linux 直接 rename（运行中的进程继续用旧 inode），systemd 部署要
+  `systemctl restart go-shell` 才生效
+- 二进制目录无写权限时报错并提示用 sudo
 
 ## 远程客户端（`-h`）
 

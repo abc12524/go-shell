@@ -101,6 +101,10 @@ var (
 	SkillHubBranch string
 	SkillHubToken  string
 
+	// ===== 自更新（-u/--update）=====
+	// Release API 地址；留空 = 内置的 GitHub latest，内网可指到自建 Gitea
+	UpdateAPI string
+
 	// ===== 数据库 =====
 	DBOnline   bool
 	SQLitePath string
@@ -460,6 +464,10 @@ func Load() {
 		SkillHubBranch = "main"
 	}
 	SkillHubToken = str(envMap, "SKILL_HUB_TOKEN", "")
+
+	// 自更新（-u/--update）的 Release API；留空用内置的 GitHub latest，
+	// 内网可指到 Gitea：http://<host>:3000/api/v1/repos/<owner>/<repo>/releases?limit=1
+	UpdateAPI = strings.TrimSpace(str(envMap, "UPDATE_API", ""))
 
 	DBOnline = boolean(envMap, "DB_ONLINE", true)
 	DataDir = resolveDir(envMap, "DATA_DIR", filepath.Join(ConfigHome, "data"))
