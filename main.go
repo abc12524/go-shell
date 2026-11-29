@@ -34,7 +34,7 @@ var exampleConfig string
 
 // version 版本号：直接运行（无参数）打印帮助时显示在首行，与发布 tag 保持一致。
 // 编译期可用 -ldflags "-X main.version=vX.Y.Z" 覆盖，方便发布流程按 tag 注入。
-var version = "v0.1.9"
+var version = "v0.1.10"
 
 // usageText 带版本号的帮助文本：正文统一放在 chat.UsageText，版本号只在入口注入。
 // 末尾统一补一个换行：帮助都用 fmt.Print 输出，不带换行的话提示符会粘在最后一行。
