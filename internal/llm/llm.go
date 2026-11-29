@@ -723,6 +723,14 @@ func md5Short(b []byte) uint32 {
 
 var forceFinalWarning = "<system-reminder>\n<user_warning>\n本轮已达到工具调用次数上限，请不要再调用工具，直接基于已有信息给出最终回答。\n</user_warning>\n</system-reminder>"
 
+// toolRoundsHintMsg 工具轮数较多时的软提醒：只建议先总结，不限制后续调用
+func toolRoundsHintMsg(n int) string {
+	return fmt.Sprintf(
+		"<system-reminder>\n<user_hint>\n本轮已连续执行 %d 轮工具调用。若现有信息已足够回答，"+
+			"可以先给出阶段性总结或最终回答；若还需要继续调用工具，照常继续即可，不设上限。\n"+
+			"</user_hint>\n</system-reminder>", n)
+}
+
 // BuildAssistantMsg 构建可序列化的 assistant 消息
 func BuildAssistantMsg(content, reasoning string, toolCalls []map[string]any, outputItems []map[string]any) map[string]any {
 	msg := map[string]any{"role": "assistant", "content": content}
@@ -774,7 +782,8 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 	forcedFinal := false
 	for len(res.ToolCalls) > 0 || len(webSearchCalls) > 0 {
 		toolRounds++
-		if toolRounds > config.MaxToolRounds {
+		if config.MaxToolRounds > 0 && toolRounds > config.MaxToolRounds {
+			// 0 = 不限制，只有设了正数上限才强制收尾
 			forcedFinal = true
 			break
 		}
@@ -813,6 +822,16 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 				messages = append(messages, recallMsg)
 				persist(sessionID, ovSessionID, []map[string]any{recallMsg})
 			}
+		}
+
+		// 软提醒：轮数较多时建议先总结，但不限制、不终结
+		// 到点与之后每次满 ToolRoundsHint 轮各提醒一次，避免每轮刷屏
+		if hint := config.ToolRoundsHint; hint > 0 && toolRounds >= hint && toolRounds%hint == 0 {
+			hintMsg := map[string]any{"role": db.InsertUserRole, "content": toolRoundsHintMsg(toolRounds)}
+			events.Warning(sink, fmt.Sprintf("工具调用已 %d 轮，提示模型可先总结", toolRounds), "tool_rounds_hint")
+			messages = append(messages, hintMsg)
+			newHistoryMsgs = append(newHistoryMsgs, hintMsg)
+			persist(sessionID, ovSessionID, []map[string]any{hintMsg})
 		}
 
 		events.Continuing(sink, toolRounds)

@@ -52,8 +52,9 @@ var (
 	BalanceURL string
 
 	// ===== 工具调用 =====
-	MaxToolRounds int
-	WebSearch     bool
+	MaxToolRounds  int // 0 = 不限制（模型自己决定何时收尾）
+	ToolRoundsHint int // 轮数软提醒阈值，只提示可先总结，不限制调用；0 = 关闭
+	WebSearch      bool
 
 	// ===== 命令输出修剪（后端 rtk-web 实现）=====
 	// execute_system_command 的输出先交给修剪服务压缩；服务不可达、超时、非 2xx
@@ -392,7 +393,10 @@ func Load() {
 
 	BalanceURL = strings.TrimSpace(str(envMap, "BALANCE_URL", ""))
 
-	MaxToolRounds = integer(envMap, "MAX_TOOL_ROUNDS", 6)
+	// 工具轮上限：0 = 不限制；正数超出后强制基于已有结果作答
+	MaxToolRounds = integer(envMap, "MAX_TOOL_ROUNDS", 12)
+	// 软提醒阈值：累计到该轮数提示「可先总结」，每满该轮数再提醒；不限制、不终结
+	ToolRoundsHint = integer(envMap, "TOOL_ROUNDS_HINT", 60)
 	WebSearch = boolean(envMap, "LLM_WEB_SEARCH", false)
 
 	TrimEnabled = boolean(envMap, "OUTPUT_TRIM_ENABLED", true)
