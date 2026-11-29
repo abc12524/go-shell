@@ -12,12 +12,16 @@
 package config
 
 import (
+	"context"
 	"crypto/subtle"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -140,6 +144,8 @@ var (
 	// PythonBin 执行 skill/*.py 用的解释器（默认 python3）。
 	// 值含目录（如 /root/.venv/bin/python3）时，该目录自动前置到 skill 子进程的
 	// PATH——venv 里 pip 装的 CLI 工具对 skill 直接可见，无需再单独配路径。
+	// 留空或仍是默认的 python3/python 时自动改认家目录 ~/.venv（见 venvDir），
+	// 显式写成别的路径（系统解释器、别的 venv）则完全按配置走。
 	PythonBin string
 
 	// ===== 目录（相对路径按 ProjectRoot 解析）=====
@@ -196,6 +202,156 @@ func fileExists(p string) bool {
 func dirExists(p string) bool {
 	st, err := os.Stat(p)
 	return err == nil && st.IsDir()
+}
+
+// ===== 家目录虚拟环境（.venv）=====
+//
+// 与 shell-tool 的 deploy.py 同一约定：skill 用的 Python 环境放 ~/.venv。
+// shell-tool 部署时建好的那份，go-shell 直接复用（依赖不必装两遍）；
+// 本机没有则首次生成配置时现建一个，并把解释器路径写进 PYTHON_BIN。
+// 换位置用 GO_SHELL_VENV（绝对路径）。
+
+// venvHome 默认虚拟环境目录：家目录下的 .venv（拿不到家目录时返回空）
+func venvHome() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".venv")
+	}
+	return ""
+}
+
+// VenvPath 实际使用的虚拟环境目录，由 Load 按 GO_SHELL_VENV 解析（相对路径按
+// ProjectRoot）；留空即家目录 ~/.venv。首次生成配置时配置还没解析，只有环境变量可依。
+var VenvPath string
+
+// venvDir 虚拟环境目录：GO_SHELL_VENV > ~/.venv
+func venvDir() string {
+	if VenvPath != "" {
+		return VenvPath
+	}
+	if v := strings.TrimSpace(os.Getenv("GO_SHELL_VENV")); v != "" {
+		return absPath(v)
+	}
+	return venvHome()
+}
+
+// venvPython 返回虚拟环境里的解释器路径，没有返回空。
+// POSIX（bin/python3）与 Windows（Scripts/python.exe）两套布局都探：
+// 部署包跨平台移动、或 WSL 里挂载 Windows 家目录时也能认出来。
+func venvPython(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	for _, p := range []string{
+		filepath.Join(dir, "bin", "python3"),
+		filepath.Join(dir, "bin", "python"),
+		filepath.Join(dir, "Scripts", "python.exe"),
+	} {
+		if fileExists(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+// systemPython 找可用的系统解释器，返回 argv 前缀（如 ["/usr/bin/python3"]、["py","-3"]）。
+// 每个候选都真跑一次 -c：Windows 的 python3 常是商店占位程序，存在但一执行就失败。
+func systemPython() []string {
+	cands := [][]string{{"python3"}, {"python"}}
+	if runtime.GOOS == "windows" {
+		cands = append(cands, []string{"py", "-3"})
+	}
+	for _, c := range cands {
+		path, err := exec.LookPath(c[0])
+		if err != nil {
+			continue
+		}
+		argv := append([]string{path}, c[1:]...)
+		if _, err := runPython(argv, 15*time.Second, "-c", "import sys"); err == nil {
+			return argv
+		}
+	}
+	return nil
+}
+
+// runPython 以 argv 前缀执行 Python 命令，超时即杀，返回合并输出。
+func runPython(argv []string, timeout time.Duration, extra ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	args := append(append([]string{}, argv[1:]...), extra...)
+	return exec.CommandContext(ctx, argv[0], args...).CombinedOutput()
+}
+
+// venvDeps 新建环境后装的最小依赖：与 shell-tool requirements.txt 的常用项对齐，
+// skill 里 requests / pymysql 出现频率最高，缺了直接 ModuleNotFoundError。
+var venvDeps = []string{"requests", "pymysql"}
+
+// ensureVenv 确保家目录虚拟环境可用，返回解释器路径（失败返回空，只告警不阻断）。
+// 只在首次生成配置时调用：已存在就复用，不重装、不升级，失败也不影响用系统 Python。
+func ensureVenv(dir string) string {
+	if py := venvPython(dir); py != "" {
+		return py
+	}
+	if dir == "" {
+		return ""
+	}
+	sys := systemPython()
+	if sys == nil {
+		fmt.Fprintln(os.Stderr, "未找到可用的 python3，跳过创建虚拟环境（skill 用系统默认解释器）")
+		return ""
+	}
+	fmt.Fprintf(os.Stderr, "首次运行：正在创建 skill 虚拟环境 %s …\n", dir)
+	if out, err := runPython(sys, 180*time.Second, "-m", "venv", dir); err != nil {
+		fmt.Fprintf(os.Stderr, "创建虚拟环境 %s 失败：%v %s\n", dir, err, tailText(out, 3))
+		return ""
+	}
+
+	py := venvPython(dir)
+	if py == "" {
+		fmt.Fprintf(os.Stderr, "虚拟环境已创建但没找到解释器：%s\n", dir)
+		return ""
+	}
+	// 装依赖要联网，失败不算错：环境本身可用，缺的库用到时再补
+	pipArgs := append([]string{"-m", "pip", "install", "--quiet", "--disable-pip-version-check"}, venvDeps...)
+	if _, err := runPython([]string{py}, 300*time.Second, pipArgs...); err != nil {
+		fmt.Fprintf(os.Stderr, "虚拟环境依赖未装齐（%v），用到时手动补：%s -m pip install %s\n",
+			err, py, strings.Join(venvDeps, " "))
+	}
+	return py
+}
+
+// tailText 取输出末 n 行，避免把整段 pip 日志糊到终端。
+func tailText(out []byte, n int) string {
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.TrimSpace(strings.Join(lines, " "))
+}
+
+// setConfigLine 把配置文件里的 key 改成 value（没有则追加），不碰内存状态。
+// 供首次生成配置后回填 PYTHON_BIN 用——那时 envMap 还没建立，不能借 UpdateEnv。
+func setConfigLine(path, key, value string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	done := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || !strings.Contains(line, "=") {
+			continue
+		}
+		if strings.TrimSpace(strings.SplitN(line, "=", 2)[0]) == key {
+			lines[i] = key + "=" + value
+			done = true
+			break
+		}
+	}
+	if !done {
+		lines = append(lines, key+"="+value)
+	}
+	return os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
 }
 
 // SetExampleConfig 注入配置模板（main 里 //go:embed .env.example）。
@@ -365,10 +521,23 @@ func Load() {
 	if !fileExists(EnvPath) {
 		_ = os.MkdirAll(filepath.Join(ConfigHome, "data"), 0o755)
 		_ = os.MkdirAll(filepath.Join(ConfigHome, "skill"), 0o755)
+		// 首次生成配置时顺手把 skill 解释器准备好：~/.venv 有就复用（shell-tool 建的那份），
+		// 没有就现建一个，再把解释器路径回填进 PYTHON_BIN——省得装完还得手动改配置。
+		venvPy := ensureVenv(venvDir())
 		if err := ensureConfigFile(EnvPath); err != nil {
 			fmt.Fprintf(os.Stderr, "生成默认配置失败：%v\n", err)
-		} else if ConfigHome == home {
-			fmt.Fprintf(os.Stderr, "已生成默认配置：%s（数据与 skill 同级）\n", EnvPath)
+		} else {
+			if venvPy != "" {
+				if err := setConfigLine(EnvPath, "PYTHON_BIN", venvPy); err != nil {
+					fmt.Fprintf(os.Stderr, "写入 PYTHON_BIN 失败：%v\n", err)
+				}
+			}
+			if ConfigHome == home {
+				fmt.Fprintf(os.Stderr, "已生成默认配置：%s（数据与 skill 同级）\n", EnvPath)
+			}
+			if venvPy != "" {
+				fmt.Fprintf(os.Stderr, "skill 解释器：%s\n", venvPy)
+			}
 		}
 	}
 	data, err := os.ReadFile(EnvPath)
@@ -499,7 +668,34 @@ func Load() {
 		InterjectGrace = 1
 	}
 
-	PythonBin = str(envMap, "PYTHON_BIN", "python3")
+	// skill 解释器：显式配了就用配的；留空或仍是模板默认的 python3 / python 时，
+	// 家目录 .venv 存在就直接用它（shell-tool 装好的依赖立刻对 skill 可见）。
+	VenvPath = ""
+	if v := strings.TrimSpace(str(envMap, "GO_SHELL_VENV", "")); v != "" {
+		VenvPath = v
+		if !filepath.IsAbs(VenvPath) {
+			VenvPath = filepath.Join(ProjectRoot, VenvPath)
+		}
+	}
+	PythonBin = strings.TrimSpace(str(envMap, "PYTHON_BIN", ""))
+	switch PythonBin {
+	case "", "python3", "python":
+		if py := venvPython(venvDir()); py != "" {
+			PythonBin = py
+		} else if PythonBin == "" {
+			PythonBin = "python3"
+		}
+	}
+	// 写死的是路径但文件已经没了（如 rm -rf ~/.venv 后配置里还留着旧路径）：
+	// 退回家目录 venv / 系统 python3，别让所有 skill 都卡在 fork/exec 找不到解释器。
+	// 只看带分隔符的路径——裸命令名（python3、py）交给 PATH 去找，不在这里判。
+	if strings.ContainsAny(PythonBin, `/\`) && !fileExists(PythonBin) {
+		if py := venvPython(venvDir()); py != "" {
+			PythonBin = py
+		} else {
+			PythonBin = "python3"
+		}
+	}
 	SkillDirCfg = resolveDir(envMap, "SKILL_DIR", filepath.Join(ConfigHome, "skill"))
 
 	MaxAPIAttempts = integer(envMap, "MAX_API_ATTEMPTS", 4)

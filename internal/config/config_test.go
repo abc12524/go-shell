@@ -1,6 +1,10 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestAccessKeyGate(t *testing.T) {
 	old := AccessKey
@@ -48,5 +52,62 @@ func TestAccessKeyGate(t *testing.T) {
 func TestAccessKeyMinLen(t *testing.T) {
 	if AccessKeyMinLen != 8 {
 		t.Fatalf("最低 %d 位，实际 %d", AccessKeyMinLen, AccessKeyMinLen)
+	}
+}
+
+func TestVenvPythonLayouts(t *testing.T) {
+	dir := t.TempDir()
+	if got := venvPython(dir); got != "" {
+		t.Fatalf("空目录不该认出解释器，实际 %q", got)
+	}
+	if got := venvPython(""); got != "" {
+		t.Fatalf("空路径应返回空，实际 %q", got)
+	}
+
+	posix := filepath.Join(dir, "bin", "python3")
+	if err := os.MkdirAll(filepath.Dir(posix), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(posix, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := venvPython(dir); got != posix {
+		t.Fatalf("应认出 POSIX 布局 %q，实际 %q", posix, got)
+	}
+
+	// Windows 布局也认，但 POSIX 的 bin/python3 优先（WSL 挂载家目录时两套并存）
+	win := filepath.Join(dir, "Scripts", "python.exe")
+	if err := os.MkdirAll(filepath.Dir(win), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(win, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := venvPython(dir); got != posix {
+		t.Fatalf("两套布局并存时应优先 POSIX，实际 %q", got)
+	}
+}
+
+func TestSetConfigLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "go.config")
+	orig := "# 注释\nPYTHON_BIN=python3\n# PYTHON_BIN=被注释掉的\nDEEPSEEK_MODEL=x\n"
+	if err := os.WriteFile(path, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := setConfigLine(path, "PYTHON_BIN", "/home/u/.venv/bin/python3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := setConfigLine(path, "GO_SHELL_VENV", "/tmp/v"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "# 注释\nPYTHON_BIN=/home/u/.venv/bin/python3\n# PYTHON_BIN=被注释掉的\nDEEPSEEK_MODEL=x\nGO_SHELL_VENV=/tmp/v\n"
+	if string(got) != want {
+		t.Fatalf("回填结果不符：\n得到 %q\n期望 %q", got, want)
 	}
 }

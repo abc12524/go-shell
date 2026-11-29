@@ -38,7 +38,8 @@ cp .env.example .env          # 首次：填 API Key 等
 2. `GO_SHELL_HOME` / `XDG_CONFIG_HOME`
 3. `~/.config/go-shell/go.config`（存在就用）
 4. `<二进制目录>/.env`（老部署，存在就用，配置与数据都留在原地）
-5. 都没有 → 在 `~/.config/go-shell/` 生成 `go.config`，并建好 `data/`、`skill/`
+5. 都没有 → 在 `~/.config/go-shell/` 生成 `go.config`，并建好 `data/`、`skill/`、
+   以及 skill 用的家目录虚拟环境 `~/.venv`（已有则复用，见下）
 
 Windows 同为 `%USERPROFILE%\.config\go-shell`。配置模板 `//go:embed` 在二进制里，
 机器上只有 `go-shell` 一个文件也能生成完整配置。
@@ -57,6 +58,10 @@ Windows 同为 `%USERPROFILE%\.config\go-shell`。配置模板 `//go:embed` 在�
   代码里的 6000 字符截断因此退化为兜底。
 - skill：`skill/<名称>/skill.py` 由 `PYTHON_BIN` 子进程执行，runner 经 `//go:embed` 内嵌
   （运行时写临时文件），并自动注入 `core.tools.envelope` 兼容层，部署目录无需带 `core/`
+- skill 运行时用家目录虚拟环境（`~/.venv`，与 shell-tool 的 `deploy.py` 同一约定）：
+  已存在就直接复用，`PYTHON_BIN` 留空/保持默认 `python3` 时自动认它；首次生成
+  `go.config` 时若没有则顺手 `python3 -m venv ~/.venv` 建一个（装 `requests`、`pymysql`），
+  并把解释器路径回填进配置。失败只告警，回退系统 `python3`。位置可用 `GO_SHELL_VENV` 改
 - 存储：本地 SQLite 唯一读写源 + 在线 MySQL 幂等同步（uid 去重 / synced 标记）
 - OpenViking：question/step 记忆注入、profile 索引、session 抓取与 commit
 - 计费：DeepSeek / OpenCode Go 峰谷单价、费用与余额查询（`BALANCE_URL` 留空走官方
@@ -72,7 +77,8 @@ SERVER_HOST=127.0.0.1   # 127.0.0.1 仅本机 / 0.0.0.0 所有网卡
 SERVER_PORT=8000
 API_ACCESS_KEY=         # 全局验证码：≥8 位生效，留空或过短 = 不校验
 INTERJECT_GRACE=45      # 插话等待落地的最长秒数
-PYTHON_BIN=python3      # skill 解释器；带目录时该目录自动前置到子进程 PATH
+PYTHON_BIN=python3      # skill 解释器；留空/默认值自动认 ~/.venv，写死则按写的来
+GO_SHELL_VENV=          # 虚拟环境位置（不填 = ~/.venv）
 SKILL_DIR=              # 默认 <配置根>/skill
 DATA_DIR=               # 默认 <配置根>/data，SQLite 落这里
 
