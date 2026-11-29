@@ -180,12 +180,13 @@ func (c *Channel) Close() {
 //   - 流式区全帧重绘、自然滚动：旧行一旦输出就定格在屏幕/回滚缓冲里，
 //     不会被后续帧覆盖侵占
 type Terminal struct {
-	mu      sync.Mutex
-	isTTY   bool
-	width   int
-	live    *liveRegion
-	pending map[string]*pendingCall
-	order   []string
+	mu       sync.Mutex
+	isTTY    bool
+	width    int
+	live     *liveRegion
+	lastKind string // 上一次流式输出的类型：思考→正文交接时补换行
+	pending  map[string]*pendingCall
+	order    []string
 }
 
 type pendingCall struct {
@@ -330,8 +331,21 @@ func (t *Terminal) stream(kind, delta string) {
 	if delta == "" {
 		return
 	}
+	// 思考结束、正文开始的交接处补一个换行：思考是直写、不进 live 区，
+	// 不补的话正文会粘在思考最后一行后面（LiteLLM 的 reasoning.summary 尤其明显）
+	if kind == "content" && t.lastKind == "reasoning" {
+		os.Stdout.WriteString("\n")
+	}
+	t.lastKind = kind
 	if !t.isTTY {
 		os.Stdout.WriteString(delta)
+		return
+	}
+	// 思考过程不走 live 区：逐段 dim 直写。live 区的定格/重绘按行数上移，
+	// 切正文时会把刚打印的思考块覆盖掉（实测只剩半行残片）
+	if kind == "reasoning" {
+		t.stopLive()
+		fmt.Fprint(os.Stdout, sty(stThink, delta))
 		return
 	}
 	if t.live == nil || t.live.kind != kind {
@@ -339,6 +353,14 @@ func (t *Terminal) stream(kind, delta string) {
 		t.live = &liveRegion{kind: kind, t: t}
 	}
 	t.live.feed(delta)
+}
+
+// ensureLine 思考直写没有结尾换行，接下一段输出前补齐。调用方需持有 t.mu。
+func (t *Terminal) ensureLine() {
+	if t.lastKind == "reasoning" {
+		os.Stdout.WriteString("\n")
+		t.lastKind = ""
+	}
 }
 
 // stopLive 定格当前 Live 区（最终渲染一次后补换行）。调用方需持有 t.mu。
@@ -439,6 +461,11 @@ func (t *Terminal) Emit(evt map[string]any) {
 	kind, _ := evt["t"].(string)
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	// 思考是直写、不带结尾换行：后面接别的板块（工具框、用量、会话提示）前先补换行，
+	// 否则会粘在思考最后一行后面
+	if kind != "reasoning" && kind != "content" {
+		t.ensureLine()
+	}
 	switch kind {
 	case "content":
 		delta, _ := evt["content"].(string)
@@ -587,4 +614,5 @@ func (t *Terminal) Flush() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.stopLive()
+	t.ensureLine()
 }
