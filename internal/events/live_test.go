@@ -173,12 +173,12 @@ func TestFenceState(t *testing.T) {
 
 func TestTrailingBlank(t *testing.T) {
 	cases := map[string]bool{
-		"a\n\n":    true,
-		"a\n  \n":  true,
-		"a\nb\n":   false,
-		"a":        false,
-		"a\n\nb":   false,
-		"\n\n":     true,
+		"a\n\n":     true,
+		"a\n  \n":   true,
+		"a\nb\n":    false,
+		"a":         false,
+		"a\n\nb":    false,
+		"\n\n":      true,
 		"a\r\n\r\n": true,
 	}
 	for text, want := range cases {
