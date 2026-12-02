@@ -478,6 +478,10 @@ func (l *liveRegion) flush(force bool) {
 	if block == "" {
 		return
 	}
+	// 终端可能被 resize：预算跟着当前屏高走，否则上移量会超出可视区被钳制
+	if h := l.t.termHeight() - liveReserve; h >= 3 {
+		l.budget = h
+	}
 	width := l.t.streamWidth()
 	overflow := estLines(block, width) > l.budget
 	done := force || l.blockDone(block)
