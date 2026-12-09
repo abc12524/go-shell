@@ -14,12 +14,12 @@ import (
 )
 
 const (
-	askMaxOptions        = 20
-	askMaxQuestions      = 12
-	askMaxTotalQuestions = 40
-	askMaxDepth          = 4
-	askMaxAttempts       = 3
-	askCustomLabel       = "自定义输入…"
+	taskMaxOptions        = 20
+	taskMaxQuestions      = 12
+	taskMaxTotalQuestions = 40
+	taskMaxDepth          = 4
+	taskMaxAttempts       = 3
+	taskCustomLabel       = "自定义输入…"
 )
 
 // apiMode 由 server.Run 打开：服务端进程即使 stdin 是终端也不应该抢输入。
