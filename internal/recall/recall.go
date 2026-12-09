@@ -16,6 +16,7 @@ import (
 
 	"go-shell/internal/config"
 	"go-shell/internal/tlsconfig"
+	"go-shell/internal/toolcall"
 )
 
 // RecallMarker / ProfileMarker 注入块标记
@@ -189,10 +190,8 @@ func msgQueryText(m map[string]any) string {
 		parts := []string{content}
 		if tcs, ok := m["tool_calls"].([]map[string]any); ok {
 			for _, tc := range tcs {
-				if fn, ok := tc["function"].(map[string]any); ok {
-					if name, _ := fn["name"].(string); name != "" {
-						parts = append(parts, name)
-					}
+				if name := toolcall.Name(tc); name != "" {
+					parts = append(parts, name)
 				}
 			}
 		}
@@ -535,10 +534,7 @@ func toolInputValue(raw any) any {
 }
 
 func toolCallFields(tc map[string]any) (string, string, any) {
-	fn, _ := tc["function"].(map[string]any)
-	id, _ := tc["id"].(string)
-	name, _ := fn["name"].(string)
-	return id, name, fn["arguments"]
+	return toolcall.ID(tc), toolcall.Name(tc), toolcall.RawArguments(tc)
 }
 
 func toolCallPart(tc map[string]any) map[string]any {

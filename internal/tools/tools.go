@@ -16,6 +16,7 @@ import (
 	"go-shell/internal/config"
 	"go-shell/internal/envelope"
 	"go-shell/internal/events"
+	"go-shell/internal/toolcall"
 	"go-shell/internal/trim"
 )
 
@@ -373,12 +374,11 @@ func ProcessToolCalls(ctx context.Context, sink events.Sink, toolCalls []map[str
 }
 
 func executeSingleTool(ctx context.Context, sink events.Sink, tc map[string]any) map[string]any {
-	fn, _ := tc["function"].(map[string]any)
-	functionName, _ := fn["name"].(string)
-	rawArgs := stringOf(fn["arguments"])
-	callID := stringOf(tc["id"])
+	functionName := toolcall.Name(tc)
+	rawArgs := toolcall.Arguments(tc)
+	callID := toolcall.ID(tc)
 
-	arguments, errStr := ParseToolArguments(fn["arguments"])
+	arguments, errStr := ParseToolArguments(toolcall.RawArguments(tc))
 	if errStr != "" {
 		events.ToolCall(sink, functionName, nil, rawArgs, callID, errStr)
 		return map[string]any{

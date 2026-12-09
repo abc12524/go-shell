@@ -22,6 +22,7 @@ import (
 	"go-shell/internal/interject"
 	"go-shell/internal/recall"
 	"go-shell/internal/tlsconfig"
+	"go-shell/internal/toolcall"
 	"go-shell/internal/tools"
 )
 
@@ -80,10 +81,9 @@ func toResponsesInput(messages []map[string]any) []map[string]any {
 					})
 				}
 				for _, tc := range toolCallList(m["tool_calls"]) {
-					fn, _ := tc["function"].(map[string]any)
 					items = append(items, map[string]any{
-						"type": "function_call", "call_id": tc["id"],
-						"name": fn["name"], "arguments": stringOf(fn["arguments"]),
+						"type": "function_call", "call_id": toolcall.ID(tc),
+						"name": toolcall.Name(tc), "arguments": toolcall.Arguments(tc),
 					})
 				}
 			}
@@ -138,10 +138,9 @@ func toChatMessages(messages []map[string]any) []map[string]any {
 			if tcs := toolCallList(m["tool_calls"]); len(tcs) > 0 {
 				var serialized []map[string]any
 				for _, tc := range tcs {
-					fn, _ := tc["function"].(map[string]any)
 					serialized = append(serialized, map[string]any{
-						"id": tc["id"], "type": "function",
-						"function": map[string]any{"name": fn["name"], "arguments": stringOf(fn["arguments"])},
+						"id": toolcall.ID(tc), "type": "function",
+						"function": map[string]any{"name": toolcall.Name(tc), "arguments": toolcall.Arguments(tc)},
 					})
 				}
 				msg["tool_calls"] = serialized
