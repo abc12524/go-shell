@@ -32,7 +32,7 @@ internal/
   console/                 Windows 控制台代码页 + ANSI 初始化（非 Windows 空实现，build tag 分文件）
   chat/                    对话主流程 RunTurn：会话解析 → 记忆注入 → llm 循环 → 落库 → 用量
   llm/                     唯一 LLM 出口：Responses / Chat Completions 流式 + 工具调用循环 + 重试
-  tools/                   原生工具：get_system_info / execute_system_command / skill / skill_hub
+  tools/                   原生工具：get_system_info / ask_user / execute_system_command / skill / skill_hub / compress_context
     runner.go, runner.py   skill 执行 shim（内嵌，运行期落到临时目录）
     proc_*.go              子进程树超时击杀（Unix 进程组 / Windows taskkill /T）
     charset.go             Windows GBK→UTF-8 修正
@@ -82,7 +82,8 @@ main / server（传输层）
 ### 3.3 工具与 skill
 
 - 工具 schema 在 `tools.ToolsSchema()`，与 Python 版**逐字一致**（含描述文案）。工具集只有
-  `get_system_info` / `execute_system_command` / `skill` / `skill_hub`；`LLM_WEB_SEARCH=true`
+  `get_system_info` / `ask_user` / `execute_system_command` / `skill` / `skill_hub` /
+  `compress_context`；`LLM_WEB_SEARCH=true`
   时追加服务端内置的 `{"type":"web_search"}`（Responses API 的服务端工具，不是本地实现）。
 - 工具返回值**必须是信封 JSON 字符串**：成功 `envelope.Ok`，失败 `envelope.Error(msg, code)`。
   不要返回裸文本、不要返回 Go 结构体。

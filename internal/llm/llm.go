@@ -21,17 +21,23 @@ import (
 	"go-shell/internal/events"
 	"go-shell/internal/interject"
 	"go-shell/internal/recall"
+	"go-shell/internal/tlsconfig"
 	"go-shell/internal/tools"
 )
 
 // Usage 归一化后的 token 用量
 type Usage struct {
-	PromptTokens         int64
-	CompletionTokens     int64
-	PromptCacheHitTokens int64
+	PromptTokens          int64
+	CompletionTokens      int64
+	PromptCacheHitTokens  int64
 	PromptCacheMissTokens int64
-	TotalTokens          int64
-	ReasoningTokens      int64
+	TotalTokens           int64
+	ReasoningTokens       int64
+
+	// 最近一次请求的上下文窗口水位（不是累计值），用于末尾展示。
+	ContextUsedTokens   int64
+	ContextWindowTokens int64
+	ContextPercent      float64
 }
 
 // StreamResult 单次流式请求结果（两协议签名一致）
@@ -69,7 +75,7 @@ func toResponsesInput(messages []map[string]any) []map[string]any {
 				}
 				if reasoning := stringOf(m["reasoning_content"]); reasoning != "" {
 					items = append(items, map[string]any{
-						"type": "reasoning",
+						"type":    "reasoning",
 						"content": []map[string]any{{"type": "reasoning_text", "text": reasoning}},
 					})
 				}
@@ -197,7 +203,19 @@ func headers(sessionID string) (map[string]string, error) {
 		h["User-Agent"] = config.UserAgent
 	}
 	if config.SessionHeader != "" && sessionID != "" {
-		h[config.SessionHeader] = sessionID
+		h[http.CanonicalHeaderKey(config.SessionHeader)] = sessionID
+	}
+	// 额外请求头：任意 k=v，值里的 {session} 换当前会话；空值表示删除该头。
+	for name, value := range config.ExtraHeaders {
+		key := http.CanonicalHeaderKey(strings.TrimSpace(name))
+		if key == "" {
+			continue
+		}
+		if value == "" {
+			delete(h, key)
+			continue
+		}
+		h[key] = strings.ReplaceAll(value, "{session}", sessionID)
 	}
 	return h, nil
 }
@@ -231,9 +249,27 @@ func dialHint(err error) string {
 	return ""
 }
 
+// streamClient 流式请求客户端：保留默认代理 / 连接池，再套上出站 TLS 配置。
+func streamClient() (*http.Client, error) {
+	tr, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		tr = &http.Transport{}
+	} else {
+		tr = tr.Clone()
+	}
+	if err := tlsconfig.Apply(tr); err != nil {
+		return nil, err
+	}
+	return &http.Client{Transport: tr, Timeout: 0}, nil // 流式：不设总超时，依赖 ctx
+}
+
 // postStream 发起流式 POST（带瞬时错误重试与 stream_options 容错）
 func postStream(ctx context.Context, path string, hdrs map[string]string, payload map[string]any, sink events.Sink) (io.ReadCloser, error) {
 	url := apiURL(path)
+	client, err := streamClient()
+	if err != nil {
+		return nil, fmt.Errorf("TLS 配置错误：%v", err)
+	}
 	attempts := config.MaxAPIAttempts
 	for attempt := 1; attempt <= attempts; attempt++ {
 		body, _ := json.Marshal(payload)
@@ -244,7 +280,6 @@ func postStream(ctx context.Context, path string, hdrs map[string]string, payloa
 		for k, v := range hdrs {
 			req.Header.Set(k, v)
 		}
-		client := &http.Client{Timeout: 0} // 流式：不设总超时，依赖 ctx
 		resp, err := client.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -762,7 +797,7 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 	if err != nil {
 		return "", "", nil, nil, nil, nil, err
 	}
-	total = AddUsage(total, res.Usage)
+	total = setContextMetrics(AddUsage(total, res.Usage), res.Usage)
 	var webSearchCalls []map[string]any
 	for _, oi := range res.OutputItems {
 		if t, _ := oi["type"].(string); t == "web_search_call" {
@@ -775,7 +810,11 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 	// 无工具调用 → 直接返回最终回答
 	if len(res.ToolCalls) == 0 && len(webSearchCalls) == 0 {
 		persist(sessionID, ovSessionID, []map[string]any{assistantMsg})
-		return content, reasoning, total, assistantMsg, nil, []map[string]any{assistantMsg}, nil
+		newHistory := []map[string]any{assistantMsg}
+		if hint := maybeContextHint(sink, messages, res.Usage, sessionID, ovSessionID, nil); hint != nil {
+			newHistory = append(newHistory, hint)
+		}
+		return content, reasoning, total, assistantMsg, nil, newHistory, nil
 	}
 
 	toolRounds := 0
@@ -796,6 +835,12 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 		messages = append(messages, assistantMsg)
 		messages = append(messages, toolResults...)
 		persist(sessionID, ovSessionID, append([]map[string]any{assistantMsg}, toolResults...))
+
+		// ---- 上下文水位：达到阈值时注入压缩提醒，赶在下一次模型调用前生效 ----
+		if hint := maybeContextHint(sink, messages, res.Usage, sessionID, ovSessionID, toolResults); hint != nil {
+			messages = append(messages, hint)
+			newHistoryMsgs = append(newHistoryMsgs, hint)
+		}
 
 		// ---- 插话落地：用户在干活期间追的话，在这里进入上下文 ----
 		// 位置只能在**整批**工具结果之后：掺在并行结果中间会留下没有 output 的
@@ -839,7 +884,7 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 		if err != nil {
 			return "", "", total, nil, allToolResults, newHistoryMsgs, err
 		}
-		total = AddUsage(total, res.Usage)
+		total = setContextMetrics(AddUsage(total, res.Usage), res.Usage)
 		webSearchCalls = nil
 		for _, oi := range res.OutputItems {
 			if t, _ := oi["type"].(string); t == "web_search_call" {
@@ -867,7 +912,7 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 		if err != nil {
 			return "", "", total, nil, allToolResults, newHistoryMsgs, err
 		}
-		total = AddUsage(total, res.Usage)
+		total = setContextMetrics(AddUsage(total, res.Usage), res.Usage)
 		assistantMsg = BuildAssistantMsg(res.Content, res.Reasoning, res.ToolCalls, res.OutputItems)
 		content, reasoning = res.Content, res.Reasoning
 	}
@@ -880,5 +925,8 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 	}
 	newHistoryMsgs = append(newHistoryMsgs, assistantMsg)
 	persist(sessionID, ovSessionID, []map[string]any{assistantMsg})
+	if hint := maybeContextHint(sink, messages, res.Usage, sessionID, ovSessionID, nil); hint != nil {
+		newHistoryMsgs = append(newHistoryMsgs, hint)
+	}
 	return content, reasoning, total, assistantMsg, allToolResults, newHistoryMsgs, nil
 }

@@ -49,6 +49,25 @@ func TestAccessKeyGate(t *testing.T) {
 	}
 }
 
+func TestParseExtraHeaders(t *testing.T) {
+	got := ParseExtraHeaders(" x-a = 1 ; x-b=2, x-c = k=v ")
+	want := map[string]string{"x-a": "1", "x-b": "2", "x-c": "k=v"}
+	if len(got) != len(want) {
+		t.Fatalf("got=%v", got)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("headers[%s]=%q，期望 %q", k, got[k], v)
+		}
+	}
+	if got := ParseExtraHeaders("noise,x-empty="); got["x-empty"] != "" || len(got) != 1 {
+		t.Fatalf("空值应保留为删除标记：%v", got)
+	}
+	if got := ParseExtraHeaders(""); len(got) != 0 {
+		t.Fatalf("空输入应为空 map：%v", got)
+	}
+}
+
 func TestAccessKeyMinLen(t *testing.T) {
 	if AccessKeyMinLen != 8 {
 		t.Fatalf("最低 %d 位，实际 %d", AccessKeyMinLen, AccessKeyMinLen)

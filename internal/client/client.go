@@ -21,6 +21,7 @@ import (
 
 	"go-shell/internal/config"
 	"go-shell/internal/events"
+	"go-shell/internal/tlsconfig"
 )
 
 // Request 发往远程 /chat/stream 的请求体（服务端 parseRequest 解析）
@@ -32,23 +33,28 @@ type Request struct {
 	OpenID   string   `json:"openid,omitempty"`
 }
 
-func newHTTPClient() *http.Client {
+func newHTTPClient() (*http.Client, error) {
 	timeout := time.Duration(config.RemoteTimeout) * time.Second
-	return &http.Client{
-		Transport: &http.Transport{
-			DialContext:         (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).DialContext,
-			TLSHandshakeTimeout: timeout,
-			// 流式响应：不设总超时，靠 ctx 取消
-			ResponseHeaderTimeout: 60 * time.Second,
-			Proxy:                 nil, // 内网直连，别让 HTTP_PROXY 把请求送进代理
-		},
+	tr := &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout: timeout,
+		// 流式响应：不设总超时，靠 ctx 取消
+		ResponseHeaderTimeout: 60 * time.Second,
+		Proxy:                 nil, // 内网直连，别让 HTTP_PROXY 把请求送进代理
 	}
+	if err := tlsconfig.Apply(tr); err != nil {
+		return nil, err
+	}
+	return &http.Client{Transport: tr}, nil
 }
 
 // Ping 连一下 /health：地址写错 / 服务没起 / 网段不通都在这儿立刻暴露，
 // 不要等 /chat/stream 卡在 DNS 或 TCP 上。
 func Ping(ctx context.Context, tgt config.RemoteTarget) error {
-	c := newHTTPClient()
+	c, err := newHTTPClient()
+	if err != nil {
+		return fmt.Errorf("TLS 配置错误：%v", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tgt.BaseURL()+"/health", nil)
 	if err != nil {
 		return err
@@ -81,7 +87,11 @@ func Run(ctx context.Context, tgt config.RemoteTarget, reqBody Request, sink eve
 		httpReq.Header.Set("Authorization", "Bearer "+tgt.Key)
 	}
 
-	resp, err := newHTTPClient().Do(httpReq)
+	c, err := newHTTPClient()
+	if err != nil {
+		return fmt.Errorf("TLS 配置错误：%v", err)
+	}
+	resp, err := c.Do(httpReq)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()

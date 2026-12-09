@@ -34,7 +34,7 @@ type Options struct {
 
 	SkillStatus [2]string // [名称, enable|disable]
 	ShowSkills  bool
-	HubAction   string   // "" | list | install | delete
+	HubAction   string // "" | list | install | delete
 	HubNames    []string
 }
 
@@ -193,15 +193,15 @@ func ResolveSession(opts *Options) (string, bool, string) {
 // ---------- 上下文注入 ----------
 
 const (
-	skillHint        = "A skill is a reusable set of task-specific instructions. The following skills are available in this session:"
-	skillBlockOpen   = "<available_skills>"
-	skillBlockClose  = "</available_skills>"
-	reminderOpen     = "<system-reminder>"
-	reminderClose    = "</system-reminder>"
-	userTipsOpen     = "<user_tips>"
-	userTipsClose    = "</user_tips>"
-	userTurnOpen     = "<user_turn>"
-	userTurnClose    = "</user_turn>"
+	skillHint       = "A skill is a reusable set of task-specific instructions. The following skills are available in this session:"
+	skillBlockOpen  = "<available_skills>"
+	skillBlockClose = "</available_skills>"
+	reminderOpen    = "<system-reminder>"
+	reminderClose   = "</system-reminder>"
+	userTipsOpen    = "<user_tips>"
+	userTipsClose   = "</user_tips>"
+	userTurnOpen    = "<user_turn>"
+	userTurnClose   = "</user_turn>"
 )
 
 var legacyMarks = []string{"[上下文] 当前可用 skill", "[上下文] 新增可用 skill"}
@@ -370,11 +370,27 @@ func RunTurn(ctx context.Context, opts *Options, sink events.Sink) (string, erro
 	}
 
 	events.DB(sink, db.OnlineEnabled())
+
+	// 交接文档：上一轮模型用 compress_context 提交的压缩上下文。
+	// 存在时强制新开会话（无论用户有没有加 -n），并把 <history> 注入首轮上下文；
+	// 若用户显式 -s 指定会话，则尊重其选择，本轮不注入、文档留待下次生效。
+	handoff, hasHandoff := db.PendingHandoff()
+	if hasHandoff && opts.SessionID != "" {
+		events.Warning(sink, "检测到待生效的交接文档；本轮已用 -s 指定会话，未注入（不加 -s 的下一次对话生效）", "handoff_skipped")
+		hasHandoff = false
+	}
+	if hasHandoff {
+		opts.New = true
+	}
+
 	sessionID, isNew, errMsg := ResolveSession(opts)
 	if errMsg != "" {
 		return "", fmt.Errorf("%s", errMsg)
 	}
 	events.Session(sink, map[bool]string{true: "new", false: "resume"}[isNew], sessionID)
+	if hasHandoff {
+		events.Handoff(sink, len([]rune(handoff.Content)))
+	}
 	turn.SetSession(sessionID)
 	events.Turn(sink, turn.ID)
 
@@ -388,6 +404,9 @@ func RunTurn(ctx context.Context, opts *Options, sink events.Sink) (string, erro
 	db.AppendMessages(sessionID, []map[string]any{{"role": "user", "content": opts.Question}})
 
 	blocks := []string{takeSkillBlock(sessionID)}
+	if hasHandoff {
+		blocks = append([]string{handoff.Content}, blocks...)
+	}
 
 	if config.OVCapture {
 		recall.OpenVikingCapture(ovSessionID, []map[string]any{{"role": "user", "content": opts.Question}})
@@ -410,11 +429,15 @@ func RunTurn(ctx context.Context, opts *Options, sink events.Sink) (string, erro
 	blocks = append(blocks, takeUserTipsBlock(sessionID))
 
 	injectTurnContext(sessionID, turnNo, blocks)
+	if hasHandoff {
+		db.ApplyHandoff(handoff.UID, sessionID)
+	}
 
 	stored := db.LoadMessages(sessionID)
 	messages := append([]map[string]any{{"role": "system", "content": systemPrompt}}, stored...)
 
 	events.Question(sink, opts.Question)
+	ctx = tools.WithSessionID(ctx, sessionID)
 	content, _, total, _, _, _, err := llm.ChatCompletionWithTools(ctx, messages, sink, sessionID, ovSessionID)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -449,7 +472,8 @@ func printUsageStats(sink events.Sink, usage *llm.Usage, askedAt time.Time) {
 	events.Usage(sink, config.Model, peak,
 		usage.PromptCacheHitTokens, usage.PromptCacheMissTokens, usage.CompletionTokens,
 		costs.Hit, costs.Miss, costs.Out, totalCost, balance, currency,
-		symbol, billing.PeriodLabel(peak), billing.IsOpenCodeGo())
+		symbol, billing.PeriodLabel(peak), billing.IsOpenCodeGo(), config.Provider,
+		usage.ContextUsedTokens, usage.ContextWindowTokens, usage.ContextPercent)
 }
 
 // ---------- 非对话动作（-s / -S / -I / -D）----------

@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"go-shell/internal/config"
+	"go-shell/internal/tlsconfig"
 )
 
 // maxBodyBytes 单次请求体上限：rtk-web 的 RTK_WEB_MAX_BODY 默认 10 MiB，超了就跳过修剪。
@@ -36,9 +37,9 @@ var lossyRe = regexp.MustCompile(
 	`(?m)lines elided|\[\+\d+ chars\]|\d+ chars truncated|^\s*\.\.\. \(\d+ (?:more|filtered)`)
 
 var (
-	mu        sync.Mutex    // 保护 downUntil
-	downUntil time.Time     // 熔断截止时间：服务挂了不必每条命令都等满超时
-	once      sync.Once     // 客户端只建一次，复用连接
+	mu        sync.Mutex // 保护 downUntil
+	downUntil time.Time  // 熔断截止时间：服务挂了不必每条命令都等满超时
+	once      sync.Once  // 客户端只建一次，复用连接
 	client    *http.Client
 )
 
@@ -139,16 +140,19 @@ func Apply(text string) (string, map[string]any, bool) {
 // 送进代理（与 internal/client 同样的处理）。
 func httpClient() *http.Client {
 	once.Do(func() {
+		tr := &http.Transport{
+			Proxy:                 nil,
+			DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: time.Duration(config.TrimTimeout * float64(time.Second)),
+			MaxIdleConns:          4,
+			IdleConnTimeout:       90 * time.Second,
+		}
+		// CA 配错时保持默认根证书：修剪本来就允许静默回退原文。
+		_ = tlsconfig.Apply(tr)
 		client = &http.Client{
-			Timeout: time.Duration(config.TrimTimeout * float64(time.Second)),
-			Transport: &http.Transport{
-				Proxy:                 nil,
-				DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-				TLSHandshakeTimeout:   5 * time.Second,
-				ResponseHeaderTimeout: time.Duration(config.TrimTimeout * float64(time.Second)),
-				MaxIdleConns:          4,
-				IdleConnTimeout:       90 * time.Second,
-			},
+			Timeout:   time.Duration(config.TrimTimeout * float64(time.Second)),
+			Transport: tr,
 		}
 	})
 	return client

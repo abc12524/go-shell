@@ -16,6 +16,7 @@ import (
 
 	"go-shell/internal/config"
 	"go-shell/internal/envelope"
+	"go-shell/internal/tlsconfig"
 )
 
 // SkillMeta 解析出的 skill 元数据
@@ -260,6 +261,8 @@ func executeSkill(name string, arguments map[string]any) string {
 	// 连 skill 自己再起子进程的解码一并修正，不必每个 skill 各自兜编码。
 	env = setEnv(env, "PYTHONUTF8", "1")
 	env = setEnv(env, "PYTHONIOENCODING", "utf-8")
+	// 自签证书：把 go-shell 的 CA 文件同步给 skill 里的 requests / urllib。
+	env = tlsconfig.Env(env, tlsconfig.CAFile())
 	// PYTHON_BIN 带目录（如 /root/.venv/bin/python3）时，把解释器所在目录前置到
 	// 子进程 PATH：skill 内再调 python / pip 装的 CLI 工具时可命中同一环境
 	if dir := filepath.Dir(config.PythonBin); dir != "." && dir != "" {

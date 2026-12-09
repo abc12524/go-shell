@@ -30,20 +30,20 @@ import (
 // ---------- 样式令牌（对齐原版 THEME） ----------
 
 var (
-	stAccent    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6"))   // bold cyan
-	stBold      = lipgloss.NewStyle().Bold(true)                                   // title
-	stMuted     = lipgloss.NewStyle()                                              // 次要文字：正常色（灰只留给思考过程/未装 skill）
-	stHint      = lipgloss.NewStyle()                                              // 表头/提示：正常色
-	stOk        = lipgloss.NewStyle().Foreground(lipgloss.Color("2"))              // green
-	stWarn      = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))              // yellow
-	stErr       = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("1"))   // bold red
-	stKey       = lipgloss.NewStyle()                                              // kv 键名：正常色
-	stPanelTtl  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6"))   // panel.title
-	stSection   = lipgloss.NewStyle()                                              // 框内分区标题：正常色
+	stAccent    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6"))     // bold cyan
+	stBold      = lipgloss.NewStyle().Bold(true)                                     // title
+	stMuted     = lipgloss.NewStyle()                                                // 次要文字：正常色（灰只留给思考过程/未装 skill）
+	stHint      = lipgloss.NewStyle()                                                // 表头/提示：正常色
+	stOk        = lipgloss.NewStyle().Foreground(lipgloss.Color("2"))                // green
+	stWarn      = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))                // yellow
+	stErr       = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("1"))     // bold red
+	stKey       = lipgloss.NewStyle()                                                // kv 键名：正常色
+	stPanelTtl  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6"))     // panel.title
+	stSection   = lipgloss.NewStyle()                                                // 框内分区标题：正常色
 	stThink     = lipgloss.NewStyle().Foreground(lipgloss.Color("245")).Italic(true) // 思考过程：唯一保留灰色的正文（灰阶斜体）
-	stNum       = lipgloss.NewStyle().Bold(true)                                   // 数字列
-	stBorderC   = lipgloss.Color("246")                                            // panel.border grey54（装饰边框）
-	stBorderErr = lipgloss.Color("1")                                              // 出错描边
+	stNum       = lipgloss.NewStyle().Bold(true)                                     // 数字列
+	stBorderC   = lipgloss.Color("246")                                              // panel.border grey54（装饰边框）
+	stBorderErr = lipgloss.Color("1")                                                // 出错描边
 
 	// JSON 高亮：键 bold cyan / 字符串 green / 数字 yellow / 字面量 magenta
 	stJSONKey   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6"))
@@ -1402,6 +1402,155 @@ func gridBlock(title string, header []string, rows [][]string, right []bool, foo
 		}))
 	}
 	return strings.Join(out, "\n")
+}
+
+func usageMoney(symbol string, v float64) string {
+	return fmt.Sprintf("%s%.4f", symbol, v)
+}
+
+func compactInt(v int64) string {
+	if v >= 1_000_000 {
+		return fmt.Sprintf("%.1fM", float64(v)/1_000_000)
+	}
+	if v >= 1000 {
+		x := float64(v) / 1000
+		if x >= 10 {
+			return fmt.Sprintf("%.0fK", x)
+		}
+		return fmt.Sprintf("%.1fK", x)
+	}
+	return strconv.FormatInt(v, 10)
+}
+
+// renderUsageBlock 用量块：标题（模型 / 峰谷 / 命中率）+ 三列明细 + 元信息。
+func renderUsageBlock(evt map[string]any) string {
+	symbol, _ := evt["symbol"].(string)
+	model, _ := evt["model"].(string)
+	period, _ := evt["period"].(string)
+	peak, _ := evt["peak"].(bool)
+	total, _ := evt["total"].(float64)
+	hit, _ := evt["hit"].(float64)
+	miss, _ := evt["miss"].(float64)
+	out, _ := evt["out"].(float64)
+	costHit, _ := evt["cost_hit"].(float64)
+	costMiss, _ := evt["cost_miss"].(float64)
+	costOut, _ := evt["cost_out"].(float64)
+	short := strings.Split(period, "（")[0]
+
+	title := sty(stBold, "用量")
+	if model != "" {
+		title += "  " + sty(stKey, model)
+	}
+	title += sty(stMuted, " · ")
+	if peak {
+		title += sty(stWarn, short)
+	} else {
+		title += sty(stOk, short)
+	}
+	if hit+miss > 0 {
+		title += sty(stMuted, " · 命中 ") + sty(stNum, fmt.Sprintf("%.0f%%", hit/(hit+miss)*100))
+	}
+
+	rows := [][3]string{
+		{"输入 · 命中", commaInt(hit), moneyOrDash(symbol, costHit, hit > 0)},
+		{"输入 · 未命中", commaInt(miss), usageMoney(symbol, costMiss)},
+		{"输出", commaInt(out), usageMoney(symbol, costOut)},
+		{"合计", commaInt(hit + miss + out), usageMoney(symbol, total)},
+	}
+	header := []string{"项目", "tokens", "费用"}
+	widths := []int{runewidth.StringWidth(header[0]), runewidth.StringWidth(header[1]), runewidth.StringWidth(header[2])}
+	for _, r := range rows {
+		for i, c := range r {
+			if w := runewidth.StringWidth(c); w > widths[i] {
+				widths[i] = w
+			}
+		}
+	}
+	line := func(cells [3]string, style func(int, string) string) string {
+		parts := make([]string, 3)
+		for i, c := range cells {
+			if i == 0 {
+				parts[i] = style(i, padTo(c, widths[i], false))
+			} else {
+				parts[i] = style(i, padTo(c, widths[i], true))
+			}
+		}
+		return "  " + strings.Join(parts, "  ")
+	}
+	var b []string
+	b = append(b, "", "  "+title)
+	b = append(b, line([3]string{header[0], header[1], header[2]}, func(_ int, s string) string { return sty(stHint, s) }))
+	for i, r := range rows {
+		bold := i == len(rows)-1
+		b = append(b, line(r, func(col int, s string) string {
+			if bold {
+				return sty(stBold, s)
+			}
+			if col > 0 {
+				return sty(stNum, s)
+			}
+			return s
+		}))
+	}
+
+	var head []string
+	provider, _ := evt["provider"].(string)
+	if provider != "" {
+		head = append(head, sty(stKey, provider))
+	}
+	noBalance, _ := evt["no_balance"].(bool)
+	if provider != "opencode-go" && !noBalance {
+		balance, _ := evt["balance"].(string)
+		if balance != "" {
+			curSymbol := "¥"
+			if c, _ := evt["currency"].(string); strings.EqualFold(c, "USD") {
+				curSymbol = "$"
+			}
+			head = append(head, sty(stMuted, "余额 ")+sty(stOk, curSymbol+balance))
+		} else {
+			head = append(head, sty(stMuted, "余额 查询失败"))
+		}
+	}
+	if len(head) > 0 {
+		b = append(b, "  "+strings.Join(head, sty(stMuted, " · ")))
+	}
+
+	if limit := anyInt64(evt["context_limit"]); limit > 0 {
+		used := anyInt64(evt["context_used"])
+		pct, _ := evt["context_percent"].(float64)
+		pctStyle := stAccent
+		if pct >= 0.9 {
+			pctStyle = stErr
+		} else if pct >= 0.7 {
+			pctStyle = stWarn
+		}
+		meta := sty(stMuted, "上下文 ") + sty(stNum, fmt.Sprintf("%d / %s", used, compactInt(limit))) +
+			sty(pctStyle, fmt.Sprintf(" (%.1f%%)", pct*100))
+		b = append(b, "  "+meta)
+	}
+	return strings.Join(b, "\n")
+}
+
+func anyInt64(v any) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case float64:
+		return int64(n)
+	case json.Number:
+		i, _ := n.Int64()
+		return i
+	}
+	return 0
+}
+
+func moneyOrDash(symbol string, v float64, show bool) string {
+	if !show {
+		return "—"
+	}
+	return usageMoney(symbol, v)
 }
 
 func commaInt(v float64) string {

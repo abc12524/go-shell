@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"go-shell/internal/config"
+	"go-shell/internal/tlsconfig"
 )
 
 // DefaultAPI 默认 Release API（GitHub 最新 Release）。
@@ -320,7 +321,11 @@ func get(rawURL string) ([]byte, error) {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", userAgent)
-	resp, err := httpClient().Do(req)
+	client, err := httpClient()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -334,13 +339,16 @@ func get(rawURL string) ([]byte, error) {
 // httpClient：私网地址绕开代理。
 // 本机常驻 HTTP_PROXY 时，Gitea（192.168.x）的请求会被塞进代理而拿不到，
 // 所以这里对私网 / 环回目标强制直连。
-func httpClient() *http.Client {
+func httpClient() (*http.Client, error) {
 	tr := &http.Transport{
 		Proxy:               proxyFor,
 		DialContext:         (&net.Dialer{Timeout: 15 * time.Second}).DialContext,
 		TLSHandshakeTimeout: 15 * time.Second,
 	}
-	return &http.Client{Transport: tr, Timeout: 5 * time.Minute}
+	if err := tlsconfig.Apply(tr); err != nil {
+		return nil, err
+	}
+	return &http.Client{Transport: tr, Timeout: 5 * time.Minute}, nil
 }
 
 func proxyFor(req *http.Request) (*url.URL, error) {

@@ -1,10 +1,10 @@
 // Package server：HTTP API（对应 server/api.py，单进程直跑引擎，不再 fork 子进程）
 //
-//   POST /chat          同步对话
-//   POST /chat/stream   SSE 流式对话
-//   POST /interject     中途插话（一句话递进正在跑的那一轮）
-//   GET  /interject/status 当前轮次与等待上限
-//   GET  /health        健康检查（不受访问验证码限制）
+//	POST /chat          同步对话
+//	POST /chat/stream   SSE 流式对话
+//	POST /interject     中途插话（一句话递进正在跑的那一轮）
+//	GET  /interject/status 当前轮次与等待上限
+//	GET  /health        健康检查（不受访问验证码限制）
 //
 // 访问验证码：.env 的 API_ACCESS_KEY（至少 8 位）。配了则除 /health 外都要带对，
 // 只认请求头 Authorization: Bearer <code>（不用 query，验证码不该出现在地址栏/日志里）。
@@ -23,6 +23,7 @@ import (
 	"go-shell/internal/config"
 	"go-shell/internal/events"
 	"go-shell/internal/interject"
+	"go-shell/internal/tools"
 )
 
 // sseEvent 构造 SSE 事件块
@@ -54,13 +55,12 @@ func parseRequest(r *http.Request) (*chat.Options, error) {
 	if v, ok := data["question"].(string); ok {
 		opts.Question = strings.TrimSpace(v)
 	}
-	// args 列表复用 CLI 解析（-n/-s/-k/-m 等）
+	// args 列表只允许数据面参数（-n / -s / -m），不能把 HTTP 层变成任意 CLI 入口：
+	// -u / -I / -D / -S / -k 一律 400，否则拿到端口就能装/删技能、改 Key。
 	if rawArgs, ok := data["args"].([]any); ok {
-		var argv []string
-		for _, a := range rawArgs {
-			if s, ok := a.(string); ok {
-				argv = append(argv, s)
-			}
+		argv, err := sanitizeRequestArgs(rawArgs)
+		if err != nil {
+			return nil, err
 		}
 		if len(argv) > 0 {
 			parsed, errMsg := chat.ParseArgs(argv)
@@ -97,6 +97,36 @@ func parseRequest(r *http.Request) (*chat.Options, error) {
 		chat.ApplyRequestEnv("", openid)
 	}
 	return opts, nil
+}
+
+// sanitizeRequestArgs 校验 HTTP 请求透传的 CLI 参数白名单。
+func sanitizeRequestArgs(raw []any) ([]string, error) {
+	allowed := map[string]int{"-n": 0, "-s": 1, "-m": 1}
+	out := make([]string, 0, len(raw))
+	for i := 0; i < len(raw); i++ {
+		flag, ok := raw[i].(string)
+		if !ok {
+			return nil, fmt.Errorf("args 必须是字符串数组")
+		}
+		n, ok := allowed[flag]
+		if !ok {
+			return nil, fmt.Errorf("args 含不允许的参数：%q", flag)
+		}
+		out = append(out, flag)
+		if n == 0 {
+			continue
+		}
+		if i+n >= len(raw) {
+			return nil, fmt.Errorf("参数 %s 缺少取值", flag)
+		}
+		value, ok := raw[i+1].(string)
+		if !ok || strings.TrimSpace(value) == "" || strings.HasPrefix(strings.TrimSpace(value), "-") {
+			return nil, fmt.Errorf("参数 %s 的取值非法", flag)
+		}
+		out = append(out, strings.TrimSpace(value))
+		i += n
+	}
+	return out, nil
 }
 
 func validateQuestion(opts *chat.Options) string {
@@ -408,6 +438,7 @@ func handlerHealth(w http.ResponseWriter, _ *http.Request) {
 
 // Run 启动 HTTP 服务
 func Run() error {
+	tools.SetAPIMode(true)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", handlerHealth)
 	mux.HandleFunc("/chat", withAccess(handlerChat))
@@ -419,10 +450,17 @@ func Run() error {
 		return fmt.Errorf("数据库初始化失败：%v", err)
 	}
 
+	if (config.ServerTLSCert == "") != (config.ServerTLSKey == "") {
+		return fmt.Errorf("SERVER_TLS_CERT 与 SERVER_TLS_KEY 必须同时配置（自签证书填 PEM 文件路径）")
+	}
+	scheme := "http"
+	if config.ServerTLSCert != "" {
+		scheme = "https"
+	}
 	addr := fmt.Sprintf("%s:%d", config.ServerHost, config.ServerPort)
 	fmt.Printf("配置：%s\n数据：%s\n", config.EnvPath, config.DataDir)
-	fmt.Printf("shell-tool API (go) 监听 http://%s  （SERVER_HOST=%s SERVER_PORT=%d）\n",
-		addr, config.ServerHost, config.ServerPort)
+	fmt.Printf("shell-tool API (go) 监听 %s://%s  （SERVER_HOST=%s SERVER_PORT=%d）\n",
+		scheme, addr, config.ServerHost, config.ServerPort)
 	if config.AccessKeyEnabled() {
 		fmt.Printf("访问验证码：已开启（至少 %d 位；请求头 Authorization: Bearer <code>，/health 除外）\n",
 			config.AccessKeyMinLen)
@@ -437,6 +475,10 @@ func Run() error {
 	srv := &http.Server{
 		Addr:    addr,
 		Handler: mux,
+	}
+	if config.ServerTLSCert != "" {
+		fmt.Printf("TLS：证书 %s，私钥 %s\n", config.ServerTLSCert, config.ServerTLSKey)
+		return srv.ListenAndServeTLS(config.ServerTLSCert, config.ServerTLSKey)
 	}
 	return srv.ListenAndServe()
 }

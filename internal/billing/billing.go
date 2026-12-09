@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go-shell/internal/config"
+	"go-shell/internal/tlsconfig"
 )
 
 // 北京时间（UTC+8）
@@ -146,16 +147,16 @@ type balanceBody struct {
 	BalanceInfos []balanceInfo `json:"balance_infos"`
 }
 
-// gatewayClient 查内网网关用：自签名证书跳过校验，且不走 HTTP_PROXY
-// （内网地址送进代理会直接失败）。
+// gatewayClient 查内网网关用：默认自签名证书跳过校验，且不走 HTTP_PROXY
+// （内网地址送进代理会直接失败）。配了 TLS_CA_FILE 则改为按 CA 正常校验。
 func gatewayClient() *http.Client {
-	return &http.Client{
-		Timeout: 10 * time.Second,
-		Transport: &http.Transport{
-			Proxy:           nil,
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
+	tr := &http.Transport{Proxy: nil}
+	if tlsconfig.CAFile() == "" {
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	} else {
+		_ = tlsconfig.Apply(tr)
 	}
+	return &http.Client{Timeout: 10 * time.Second, Transport: tr}
 }
 
 func decodeBalance(data []byte) (string, string) {
@@ -211,7 +212,11 @@ func FetchBalance() (string, string) {
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+config.APIKey)
-	client := &http.Client{Timeout: 10 * time.Second}
+	tr := &http.Transport{}
+	if err := tlsconfig.Apply(tr); err != nil {
+		return "", ""
+	}
+	client := &http.Client{Timeout: 10 * time.Second, Transport: tr}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", ""

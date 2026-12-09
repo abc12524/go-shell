@@ -153,7 +153,11 @@ func main() {
 				os.Exit(1)
 			}
 			events.Session(sink, map[bool]string{true: "new", false: "resume"}[isNew], sessionID)
-			fmt.Printf("已开启新会话：%s\n", sessionID)
+			if isNew {
+				fmt.Printf("已开启新会话：%s\n", sessionID)
+			} else {
+				fmt.Printf("沿用指定会话：%s（-s 优先于 -n，未新开）\n", sessionID)
+			}
 			return
 		}
 		fmt.Print(usageText())

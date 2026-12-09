@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"go-shell/internal/config"
+	"go-shell/internal/tlsconfig"
 )
 
 // RecallMarker / ProfileMarker 注入块标记
@@ -115,7 +116,11 @@ func ovRequest(method, path string, payload any, timeout time.Duration) map[stri
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	client := &http.Client{Timeout: timeout}
+	tr := &http.Transport{}
+	if err := tlsconfig.Apply(tr); err != nil {
+		return errPayload("TLS 配置错误 - "+sanitize(err.Error()), "transport")
+	}
+	client := &http.Client{Timeout: timeout, Transport: tr}
 	resp, err := client.Do(req)
 	if err != nil {
 		if strings.Contains(err.Error(), "timeout") {

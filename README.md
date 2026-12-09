@@ -50,7 +50,11 @@ Windows 同为 `%USERPROFILE%\.config\go-shell`。配置模板 `//go:embed` 在�
 ## 功能
 
 - LLM 双协议：DeepSeek Responses API / OpenAI 兼容 Chat Completions，流式输出
-- 工具：get_system_info / execute_system_command / skill / skill_hub（可选 web_search）
+- 工具：get_system_info / ask_user / execute_system_command / skill / skill_hub /
+  compress_context（可选 web_search）
+- 上下文水位：按 `CONTEXT_WINDOW_TOKENS` 显示占用；达到 `CONTEXT_COMPACT_THRESHOLD`
+  时注入压缩提醒，模型可用 `compress_context` 提交交接文档，下轮自动新会话并注入 `<history>`
+- LLM 额外请求头：`LLM_EXTRA_HEADERS=k=v,k2=v2`，值里的 `{session}` 替换为当前会话 id
 - 命令输出修剪：`execute_system_command` 的输出先经 rtk-web 压缩再回模型（`OUTPUT_TRIM_*`；
   服务不可达、超时、返回异常时静默回退原文，不影响退出码）。请求带 `max_chars`
   （`OUTPUT_TRIM_MAX_CHARS`，默认 6000），服务端按预算裁：首行 / 报错行 / 尾段优先，
@@ -66,7 +70,10 @@ Windows 同为 `%USERPROFILE%\.config\go-shell`。配置模板 `//go:embed` 在�
 - OpenViking：question/step 记忆注入、profile 索引、session 抓取与 commit
 - 计费：DeepSeek / OpenCode Go 峰谷单价、费用与余额查询（`BALANCE_URL` 留空走官方
   `/user/balance` + API Key；配了则查自建网关的 `/api/balance`，无需 Key）
-- 远程客户端：`-h 别名` 连远端，SSE 事件还原成本地终端渲染，与本地同一套事件协议
+- 远程客户端：`-h 别名` 连远端，SSE 事件还原成本地终端渲染，与本地同一套事件协议；
+  支持 `https://` 目标与自签证书（`TLS_CA_FILE` 或 `TLS_INSECURE_SKIP_VERIFY`）
+- 自签证书：所有出站 HTTPS（LLM / OpenViking / skill 仓库 / 修剪 / 自更新 / 余额）
+  共用一套信任配置；server 也可用 `SERVER_TLS_CERT` / `SERVER_TLS_KEY` 直接以 HTTPS 启动
 - 自更新：`-u/--update` 查最新 Release → 下载本平台的包 → sha256 校验 → 原地替换自身
   （源默认 GitHub，内网用 `UPDATE_API` 指到 Gitea）
 
@@ -75,7 +82,12 @@ Windows 同为 `%USERPROFILE%\.config\go-shell`。配置模板 `//go:embed` 在�
 ```bash
 SERVER_HOST=127.0.0.1   # 127.0.0.1 仅本机 / 0.0.0.0 所有网卡
 SERVER_PORT=8000
+SERVER_TLS_CERT=        # 可选：HTTPS 证书（PEM 路径），与下面一项同时配置
+SERVER_TLS_KEY=         # 可选：HTTPS 私钥（PEM 路径）；自签证书可直接用
 API_ACCESS_KEY=         # 全局验证码：≥8 位生效，留空或过短 = 不校验
+
+TLS_CA_FILE=            # 出站 HTTPS 额外信任的 CA（PEM）；适配内网自签服务
+TLS_INSECURE_SKIP_VERIFY=false  # true=跳过证书校验（仅调试；生产优先用 CA）
 INTERJECT_GRACE=45      # 插话等待落地的最长秒数
 PYTHON_BIN=python3      # skill 解释器；留空/默认值自动认 ~/.venv，写死则按写的来
 GO_SHELL_VENV=          # 虚拟环境位置（不填 = ~/.venv）
@@ -87,6 +99,11 @@ REMOTE_HOST=            # -h 不带值时的默认目标
 REMOTE_PORT=8000
 REMOTE_KEY=             # 默认访问码（= 对端 API_ACCESS_KEY）
 REMOTE_TIMEOUT=15       # 建连 / 健康检查超时（秒），流式对话不设总超时
+
+LLM_EXTRA_HEADERS=      # 额外请求头，如 x-trace-tag=team-a,x-session={session}
+CONTEXT_WINDOW_TOKENS=1000000  # 模型上下文窗口大小
+CONTEXT_COMPACT_THRESHOLD=0.30 # 达到该比例注入压缩提醒；0=关闭
+CONTEXT_COMPACT_REPEAT_STEP=0.10 # 未压缩时再涨这么多才重复提醒
 
 OUTPUT_TRIM_ENABLED=true   # 命令输出是否经修剪服务压缩
 OUTPUT_TRIM_HOST=          # 修剪服务地址（留空则跳过）；如 192.168.30.181

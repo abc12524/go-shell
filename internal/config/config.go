@@ -49,6 +49,17 @@ var (
 	Provider      string // deepseek | opencode-go
 	SessionHeader string
 	UserAgent     string
+	// ExtraHeaders：LLM_EXTRA_HEADERS 解析出的额外请求头（k=v,k2=v2）；
+	// 值里的 {session} 会替换成当前会话 id，空值表示删除该请求头。
+	ExtraHeaders map[string]string
+
+	// ===== 出站 HTTPS / 自签证书 =====
+	// TLSCAFile：额外信任的 CA 证书（PEM）。内网 Gitea / OpenViking / LLM 网关
+	// 等使用自签证书时填它；留空则只认系统根证书（另兼容标准环境变量
+	// SSL_CERT_FILE / REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE）。
+	TLSCAFile string
+	// TLSInsecureSkipVerify：跳过证书校验。仅内网自签调试用，生产优先配 TLSCAFile。
+	TLSInsecureSkipVerify bool
 
 	// ===== 账户余额查询 =====
 	// 留空 = 用 DEEPSEEK_API_KEY 查官方 {DEEPSEEK_BASE_URL}/user/balance；
@@ -59,6 +70,14 @@ var (
 	MaxToolRounds  int // 0 = 不限制（模型自己决定何时收尾）
 	ToolRoundsHint int // 轮数软提醒阈值，只提示可先总结，不限制调用；0 = 关闭
 	WebSearch      bool
+
+	// ===== 上下文窗口水位 =====
+	// CONTEXT_WINDOW_TOKENS：模型上下文窗口（不是累计 token）；
+	// CONTEXT_COMPACT_THRESHOLD：达到该比例时注入压缩提醒，0=关闭；
+	// CONTEXT_COMPACT_REPEAT_STEP：未压缩时水位再涨这么多才重复提醒。
+	ContextWindowTokens      int
+	ContextCompactThreshold  float64
+	ContextCompactRepeatStep float64
 
 	// ===== 命令输出修剪（后端 rtk-web 实现）=====
 	// execute_system_command 的输出先交给修剪服务压缩；服务不可达、超时、非 2xx
@@ -121,6 +140,10 @@ var (
 	// ===== HTTP 服务（go-shell server）=====
 	ServerHost string // 127.0.0.1 或 0.0.0.0
 	ServerPort int
+	// ServerTLSCert / ServerTLSKey：两个都配时 server 用 HTTPS 启动；
+	// 自签证书可直接填 PEM 文件路径。留空仍是 HTTP。
+	ServerTLSCert string
+	ServerTLSKey  string
 
 	// ===== 远程客户端（go-shell -h <别名>）=====
 	// RemoteHosts 别名 → 目标（REMOTE_HOSTS 解析结果）
@@ -425,6 +448,28 @@ func str(m map[string]string, key, def string) string {
 	return def
 }
 
+// ParseExtraHeaders 解析 LLM_EXTRA_HEADERS：'k=v,k2=v2' / 分号分隔。
+// 空值保留为 ""（表示删除该请求头），非法片段忽略。
+func ParseExtraHeaders(text string) map[string]string {
+	out := map[string]string{}
+	for _, part := range strings.FieldsFunc(text, func(r rune) bool { return r == ',' || r == ';' }) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		eq := strings.Index(part, "=")
+		if eq <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(part[:eq])
+		if key == "" {
+			continue
+		}
+		out[key] = strings.TrimSpace(part[eq+1:])
+	}
+	return out
+}
+
 func boolean(m map[string]string, key string, def bool) bool {
 	v := strings.ToLower(str(m, key, ""))
 	if v == "" {
@@ -558,11 +603,25 @@ func Load() {
 	if Provider == "" {
 		Provider = InferProvider(BaseURL)
 	}
-	SessionHeader = str(envMap, "LLM_SESSION_HEADER", "")
-	if SessionHeader == "" && strings.HasPrefix(Provider, "opencode") {
-		SessionHeader = "x-opencode-session"
+	sessionHeader := strings.TrimSpace(str(envMap, "LLM_SESSION_HEADER", ""))
+	switch strings.ToLower(sessionHeader) {
+	case "none", "off", "-":
+		sessionHeader = ""
+	case "":
+		if strings.HasPrefix(Provider, "opencode") {
+			sessionHeader = "x-opencode-session"
+		}
 	}
+	SessionHeader = sessionHeader
 	UserAgent = str(envMap, "LLM_USER_AGENT", "")
+	ExtraHeaders = ParseExtraHeaders(str(envMap, "LLM_EXTRA_HEADERS", ""))
+
+	// 出站 HTTPS：自定义 CA / 跳过校验（自签证书）
+	TLSCAFile = strings.TrimSpace(str(envMap, "TLS_CA_FILE", ""))
+	if TLSCAFile != "" && !filepath.IsAbs(TLSCAFile) {
+		TLSCAFile = filepath.Join(ProjectRoot, TLSCAFile)
+	}
+	TLSInsecureSkipVerify = boolean(envMap, "TLS_INSECURE_SKIP_VERIFY", false)
 
 	BalanceURL = strings.TrimSpace(str(envMap, "BALANCE_URL", ""))
 
@@ -571,6 +630,19 @@ func Load() {
 	// 软提醒阈值：累计到该轮数提示「可先总结」，每满该轮数再提醒；不限制、不终结
 	ToolRoundsHint = integer(envMap, "TOOL_ROUNDS_HINT", 60)
 	WebSearch = boolean(envMap, "LLM_WEB_SEARCH", false)
+
+	ContextWindowTokens = integer(envMap, "CONTEXT_WINDOW_TOKENS", 1000000)
+	if ContextWindowTokens <= 0 {
+		ContextWindowTokens = 1000000
+	}
+	ContextCompactThreshold = float(envMap, "CONTEXT_COMPACT_THRESHOLD", 0.30)
+	if ContextCompactThreshold < 0 || ContextCompactThreshold >= 1 {
+		ContextCompactThreshold = 0.30
+	}
+	ContextCompactRepeatStep = float(envMap, "CONTEXT_COMPACT_REPEAT_STEP", 0.10)
+	if ContextCompactRepeatStep <= 0 || ContextCompactRepeatStep >= 1 {
+		ContextCompactRepeatStep = 0.10
+	}
 
 	TrimEnabled = boolean(envMap, "OUTPUT_TRIM_ENABLED", true)
 	TrimHost = strings.TrimSpace(str(envMap, "OUTPUT_TRIM_HOST", ""))
@@ -650,6 +722,8 @@ func Load() {
 
 	ServerHost = str(envMap, "SERVER_HOST", "127.0.0.1")
 	ServerPort = integer(envMap, "SERVER_PORT", 8000)
+	ServerTLSCert = strings.TrimSpace(str(envMap, "SERVER_TLS_CERT", ""))
+	ServerTLSKey = strings.TrimSpace(str(envMap, "SERVER_TLS_KEY", ""))
 
 	// 远程客户端：别名表 + 默认目标
 	RemoteHosts = parseRemoteHosts(str(envMap, "REMOTE_HOSTS", ""))

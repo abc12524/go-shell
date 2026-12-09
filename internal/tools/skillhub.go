@@ -17,11 +17,18 @@ import (
 
 	"go-shell/internal/config"
 	"go-shell/internal/envelope"
+	"go-shell/internal/tlsconfig"
 )
 
 const hubTimeout = 30 * time.Second
 
-var skillNameRe2 = regexp.MustCompile(`^[A-Za-z0-9_.\-]+$`)
+var skillNameRe2 = regexp.MustCompile(`^[A-Za-z0-9_\-][A-Za-z0-9_.\-]*$`)
+
+// safeSkillName 必须是 skill/ 下的单层目录名：字符集之外还要显式排除 . / ..，
+// 否则 remove 会顺着 filepath.Join 删到上层目录。
+func safeSkillName(name string) bool {
+	return skillNameRe2.MatchString(name) && name != "." && name != ".."
+}
 
 func hubRepo() string {
 	if v := strings.Trim(strings.TrimSpace(config.SkillHubRepo), "/"); v != "" {
@@ -105,7 +112,11 @@ func httpGet(url string) ([]byte, error) {
 	for k, v := range hubHeaders() {
 		req.Header.Set(k, v)
 	}
-	client := &http.Client{Timeout: hubTimeout}
+	tr := &http.Transport{}
+	if err := tlsconfig.Apply(tr); err != nil {
+		return nil, err
+	}
+	client := &http.Client{Timeout: hubTimeout, Transport: tr}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -311,7 +322,7 @@ func collectViaTarball(path string) ([][2]string, error) {
 // Install 下载并安装指定 skill
 func Install(name string) (map[string]any, error) {
 	name = strings.TrimSpace(name)
-	if !skillNameRe2.MatchString(name) {
+	if !safeSkillName(name) {
 		return nil, fmt.Errorf("非法 skill名 '%s'", name)
 	}
 	index, err := FetchIndex()
@@ -422,7 +433,7 @@ func Install(name string) (map[string]any, error) {
 // Remove 卸载已安装的 skill
 func Remove(name string) (map[string]any, error) {
 	name = strings.TrimSpace(name)
-	if !skillNameRe2.MatchString(name) {
+	if !safeSkillName(name) {
 		return nil, fmt.Errorf("非法 skill名 '%s'", name)
 	}
 	destDir := filepath.Join(SkillDir(), name)

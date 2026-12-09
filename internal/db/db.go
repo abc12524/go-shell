@@ -1,9 +1,9 @@
 // Package db：存储层（对应 core/db.py）
 //
 // 单一读写源 + 在线副本：
-//   1. 本地 SQLite 是唯一读写源；
-//   2. 在线 MySQL 仅作同步副本，按 uid 幂等去重；
-//   3. 每条记录带 synced 标记，失败保持未同步下次重试。
+//  1. 本地 SQLite 是唯一读写源；
+//  2. 在线 MySQL 仅作同步副本，按 uid 幂等去重；
+//  3. 每条记录带 synced 标记，失败保持未同步下次重试。
 package db
 
 import (
@@ -89,6 +89,11 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 CREATE TABLE IF NOT EXISTS sync_meta (
     key   TEXT PRIMARY KEY,
     value TEXT
+);
+CREATE TABLE IF NOT EXISTS handoff_applied (
+    uid             TEXT PRIMARY KEY,
+    applied_session TEXT NOT NULL DEFAULT '',
+    applied_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 `
 
@@ -250,6 +255,74 @@ func CloseAllActiveSessions() {
 	go SyncPending(nil)
 }
 
+// ============= 上下文交接（压缩） =============
+
+// HandoffOpen / HandoffClose：交接文档在消息里的包裹标记。
+const (
+	HandoffOpen  = "<history>"
+	HandoffClose = "</history>"
+)
+
+// Handoff 待生效的交接文档。
+type Handoff struct {
+	UID       string
+	SessionID string
+	Content   string
+	CreatedAt string
+}
+
+// SaveHandoff 把交接文档写入当前会话（role=insert_user），返回 (uid, 正文字符数)。
+func SaveHandoff(sessionID, body string) (string, int, error) {
+	text := strings.TrimSpace(body)
+	if text == "" {
+		return "", 0, fmt.Errorf("交接文档内容为空")
+	}
+	content := HandoffOpen + "\n" + text + "\n" + HandoffClose
+	id := uid()
+	mu.Lock()
+	// 同一时刻只保留一份待生效文档：旧文档标记为已失效但仍留在历史中。
+	sqliteDB.Exec("INSERT OR IGNORE INTO handoff_applied (uid, applied_session) "+
+		"SELECT uid, '' FROM chat_messages WHERE role=? AND substr(content, 1, ?) = ?",
+		InsertUserRole, len([]rune(HandoffOpen)), HandoffOpen)
+	sqliteDB.Exec(
+		"INSERT INTO chat_messages (uid, session_id, role, content, synced) VALUES (?,?,?,?,0)",
+		id, sessionID, InsertUserRole, content)
+	sqliteDB.Exec("UPDATE chat_sessions SET updated_at=CURRENT_TIMESTAMP, synced=0 WHERE id=?", sessionID)
+	mu.Unlock()
+	go SyncPending(nil)
+	return id, len([]rune(text)), nil
+}
+
+// PendingHandoff 取最近一条未生效的交接文档。
+func PendingHandoff() (Handoff, bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	var h Handoff
+	err := sqliteDB.QueryRow(
+		"SELECT m.uid, m.session_id, m.content, m.created_at FROM chat_messages m "+
+			"WHERE m.role=? AND substr(m.content, 1, ?) = ? "+
+			"AND NOT EXISTS (SELECT 1 FROM handoff_applied a WHERE a.uid = m.uid) "+
+			"ORDER BY m.id DESC LIMIT 1",
+		InsertUserRole, len([]rune(HandoffOpen)), HandoffOpen).Scan(&h.UID, &h.SessionID, &h.Content, &h.CreatedAt)
+	if err != nil {
+		return Handoff{}, false
+	}
+	return h, true
+}
+
+// ApplyHandoff 标记交接文档已在 sessionID 生效。
+func ApplyHandoff(uid, sessionID string) {
+	if uid == "" {
+		return
+	}
+	mu.Lock()
+	sqliteDB.Exec(
+		"INSERT INTO handoff_applied (uid, applied_session) VALUES (?,?) "+
+			"ON CONFLICT(uid) DO UPDATE SET applied_session=excluded.applied_session, applied_at=CURRENT_TIMESTAMP",
+		uid, sessionID)
+	mu.Unlock()
+}
+
 func CountUserTurns(sessionID string) int {
 	mu.Lock()
 	defer mu.Unlock()
@@ -299,8 +372,10 @@ func AppendMessages(sessionID string, msgs []map[string]any) {
 	for _, m := range msgs {
 		toolCallsJSON := marshalOpt(m["tool_calls"])
 		outputItemsJSON := marshalOpt(m["output_items"])
-		content := stringOf(m["content"])
-		reasoning := stringOf(m["reasoning_content"])
+		// 命令输出可能按字节截断产生非法 UTF-8；落库前用替换符兜底，
+		// 避免坏字节后续让 JSON 序列化 / 会话加载出现异常。
+		content := strings.ToValidUTF8(stringOf(m["content"]), "\uFFFD")
+		reasoning := strings.ToValidUTF8(stringOf(m["reasoning_content"]), "\uFFFD")
 		sqliteDB.Exec(
 			"INSERT INTO chat_messages (uid, session_id, role, content, tool_calls_json, tool_call_id, reasoning_content, output_items_json, synced) "+
 				"VALUES (?,?,?,?,?,?,?,?,0)",
@@ -360,7 +435,7 @@ func LoadMessages(sessionID string) []map[string]any {
 			continue
 		}
 		r := chatRole(role)
-		m := map[string]any{"role": r, "content": content.String}
+		m := map[string]any{"role": r, "content": strings.ToValidUTF8(content.String, "\uFFFD")}
 		if r == "assistant" {
 			if toolCallsJSON.Valid && toolCallsJSON.String != "" {
 				var tcs []map[string]any
@@ -624,7 +699,7 @@ func SyncPending(sink events.Sink) {
 	sessRows.Close()
 
 	msgRows, err := sqliteDB.Query(
-		"SELECT id, uid, session_id, role, content, tool_calls_json, tool_call_id, reasoning_content, output_items_json, created_at "+
+		"SELECT id, uid, session_id, role, content, tool_calls_json, tool_call_id, reasoning_content, output_items_json, created_at " +
 			"FROM chat_messages WHERE synced=0 ORDER BY id")
 	if err != nil {
 		return

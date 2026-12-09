@@ -45,11 +45,11 @@ func Emit(s Sink, evt map[string]any) {
 	s.Emit(evt)
 }
 
-func Config(s Sink, keys []string)  { emit(s, "config", map[string]any{"keys": keys}) }
-func DB(s Sink, online bool)        { emit(s, "db", map[string]any{"online": online}) }
-func Question(s Sink, text string)  { emit(s, "question", map[string]any{"text": text}) }
-func ReasoningHeader(s Sink)        { emit(s, "reasoning_header", map[string]any{}) }
-func Continuing(s Sink, index int)  { emit(s, "continuing", map[string]any{"index": index}) }
+func Config(s Sink, keys []string) { emit(s, "config", map[string]any{"keys": keys}) }
+func DB(s Sink, online bool)       { emit(s, "db", map[string]any{"online": online}) }
+func Question(s Sink, text string) { emit(s, "question", map[string]any{"text": text}) }
+func ReasoningHeader(s Sink)       { emit(s, "reasoning_header", map[string]any{}) }
+func Continuing(s Sink, index int) { emit(s, "continuing", map[string]any{"index": index}) }
 
 func Session(s Sink, action, sessionID string) {
 	emit(s, "session", map[string]any{"action": action, "id": sessionID})
@@ -66,6 +66,11 @@ func ToolRound(s Sink, index, local, search int) {
 // Turn 本轮登记完成：id 是中途插话的目标标识（/interject 可用它指定投给哪一轮）
 func Turn(s Sink, id string) {
 	emit(s, "turn", map[string]any{"id": id})
+}
+
+// Handoff 交接文档生效事件（上下文压缩后新会话注入）。
+func Handoff(s Sink, chars int) {
+	emit(s, "handoff", map[string]any{"chars": chars})
 }
 
 // Interject 一条插话已经写进上下文（客户端据此把这句并入本轮，不再另起一轮）
@@ -119,14 +124,21 @@ func Warning(s Sink, message, code string) {
 
 // Usage 用量统计事件
 // noBalance：该服务商不提供余额（OpenCode Go），此时不显示「查询失败」
-func Usage(s Sink, model string, peak bool, hit, miss, out int64, costHit, costMiss, costOut, total float64, balance, currency, symbol, period string, noBalance bool) {
-	emit(s, "usage", map[string]any{
+func Usage(s Sink, model string, peak bool, hit, miss, out int64, costHit, costMiss, costOut, total float64, balance, currency, symbol, period string, noBalance bool, provider string, contextUsed, contextLimit int64, contextPercent float64) {
+	payload := map[string]any{
 		"model": model, "peak": peak,
 		"hit": float64(hit), "miss": float64(miss), "out": float64(out),
 		"cost_hit": costHit, "cost_miss": costMiss, "cost_out": costOut,
 		"total": total, "balance": balance, "currency": currency,
 		"symbol": symbol, "period": period, "no_balance": noBalance,
-	})
+		"provider": provider,
+	}
+	if contextLimit > 0 {
+		payload["context_used"] = contextUsed
+		payload["context_limit"] = contextLimit
+		payload["context_percent"] = contextPercent
+	}
+	emit(s, "usage", payload)
 }
 
 // ---------- Channel Sink：服务端模式 ----------
@@ -844,6 +856,9 @@ func (t *Terminal) Emit(evt map[string]any) {
 		text, _ := evt["text"].(string)
 		fmt.Println("  " + sty(stAccent, "▸ 已插入") + sty(stMuted, "（本轮改道，不另起一轮）"))
 		fmt.Println("    " + sty(stMuted, "›") + " " + sty(stBold, text))
+	case "handoff":
+		chars, _ := evt["chars"].(float64)
+		fmt.Println("  " + sty(stOk, "▸ 已载入交接文档") + sty(stMuted, fmt.Sprintf("（%d 字符，已新开会话继续）", int(chars))))
 	case "config":
 		keys, _ := evt["keys"].([]any)
 		names := make([]string, 0, len(keys))
@@ -856,32 +871,7 @@ func (t *Terminal) Emit(evt map[string]any) {
 	case "usage":
 		t.stopLive()
 		t.flushPending()
-		symbol, _ := evt["symbol"].(string)
-		model, _ := evt["model"].(string)
-		period, _ := evt["period"].(string)
-		total, _ := evt["total"].(float64)
-		hit, _ := evt["hit"].(float64)
-		miss, _ := evt["miss"].(float64)
-		out, _ := evt["out"].(float64)
-		costHit, _ := evt["cost_hit"].(float64)
-		costMiss, _ := evt["cost_miss"].(float64)
-		costOut, _ := evt["cost_out"].(float64)
-		balance, _ := evt["balance"].(string)
-		noBalance, _ := evt["no_balance"].(bool)
-		short := strings.Split(period, "（")[0]
-		rows := [][]string{
-			{"输入 · 缓存命中", commaInt(hit), money(symbol, costHit)},
-			{"输入 · 未命中", commaInt(miss), money(symbol, costMiss)},
-			{"输出", commaInt(out), money(symbol, costOut)},
-			{"合计", "", money(symbol, total)},
-		}
-		fmt.Println(gridBlock("用量 · "+model+" · "+short,
-			[]string{"项目", "tokens", "费用"}, rows, []bool{false, true, true}, 1))
-		if balance != "" {
-			fmt.Println("  " + sty(stMuted, "余额 ") + sty(stOk, symbol+balance))
-		} else if !noBalance {
-			fmt.Println("  " + sty(stMuted, "余额 查询失败"))
-		}
+		fmt.Println(renderUsageBlock(evt))
 	case "error":
 		t.stopLive()
 		t.flushPending()

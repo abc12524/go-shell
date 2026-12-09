@@ -21,13 +21,48 @@ import (
 
 var skillRe = regexp.MustCompile(`(?i)^#\s*skill\s*:\s*(\S+)\s*$`)
 
-// ToolsSchema 返回工具定义列表（与 Python 版完全一致；skill_hub 描述含当前仓库）
+// ToolsSchema 返回工具定义列表（schema 保持静态，与 Python 版对齐）。
 func ToolsSchema() []map[string]any {
 	tools := []map[string]any{
 		{"type": "function", "function": map[string]any{
 			"name":        "get_system_info",
 			"description": "获取当前操作系统的详细信息，包括系统类型、版本、架构等。适用于了解运行环境。",
 			"parameters":  map[string]any{"type": "object", "properties": map[string]any{}, "required": []any{}},
+		}},
+		{"type": "function", "function": map[string]any{
+			"name": "ask_user",
+			"description": "需要用户拍板或补充信息时调用：可一次提出多个问题，选项可挂分支追问，返回用户的选择。" +
+				"单个问题用 question + options；多个问题用 questions 数组（按顺序提问）；" +
+				"选项里的 next 是该选项被选中后继续追问的问题数组。",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"questions": map[string]any{
+						"type":        "array",
+						"description": "问题数组，按顺序提问（1~12 个），每项 {question, header?, options, default?}；与 question/options 二选一",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"question": map[string]any{"type": "string", "description": "要问用户的问题"},
+								"header":   map[string]any{"type": "string", "description": "可选短标签，用于在结果里标识该问题"},
+								"options":  askOptionsSchema(),
+								"default":  map[string]any{"type": "integer", "description": "默认项序号（回车采用，可选）"},
+							},
+							"required": []any{"options"},
+						},
+					},
+					"question": map[string]any{"type": "string", "description": "单个问题的问题文本（与 options 搭配使用）"},
+					"options":  askOptionsSchema(),
+					"default":  map[string]any{"type": "integer", "description": "单个问题的默认项序号（回车采用，可选）"},
+					"answers": map[string]any{
+						"type":        "array",
+						"description": "直接给出答案：按实际提问顺序排列的回复数组（序号 / 选项原文 / 自定义文本）；分支未触发时跳过对应答案",
+						"items":       map[string]any{"type": "string"},
+					},
+					"answer": map[string]any{"type": "string", "description": "单问题的直接答案（序号 / 选项原文 / 自定义文本）"},
+				},
+				"required": []any{},
+			},
 		}},
 		{"type": "function", "function": map[string]any{
 			"name":        "execute_system_command",
@@ -58,12 +93,27 @@ func ToolsSchema() []map[string]any {
 		}},
 		{"type": "function", "function": map[string]any{
 			"name":        "skill_hub",
-			"description": "从远程技能仓库（GitHub / Gitea）查看 / 下载 / 卸载 skill，默认仓库 " + HubSource() + "。action='list' 列出远程可装技能（含平台/依赖）；action='install' 并传 name 下载安装到本地 skill/；action='remove' 并传 name 卸载。下载即信任其代码（会在进程内执行）。",
+			"description": "从远程技能仓库（GitHub / Gitea）查看 / 下载 / 卸载 skill。action='list' 列出远程可装技能（含平台/依赖）；action='install' 并传 name 下载安装到本地 skill/；action='remove' 并传 name 卸载。下载即信任其代码（会在进程内执行）。",
 			"parameters": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"action": map[string]any{"type": "string", "description": "操作：list（默认，列出远程技能）/ install（安装）/ remove（卸载）"},
 					"name":   map[string]any{"type": "string", "description": "技能名，action=install/remove 时必填"},
+				},
+				"required": []any{},
+			},
+		}},
+		{"type": "function", "function": map[string]any{
+			"name": "compress_context",
+			"description": "上下文压缩（交接文档）。上下文过长、或当前工作要留给后续继续时调用：" +
+				"把已完成的工作、关键结论与文件路径、待办与下一步、注意事项整理成一份交接文档提交。" +
+				"文档保存为本地库中的 insert_user 记录并包在 <history> 内；" +
+				"下一轮对话（无论用户是否加 -n）会自动开启新会话，并注入该 <history> 继续工作。content 与 path 至少提供一个。",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"content": map[string]any{"type": "string", "description": "交接文档正文（Markdown 即可）：目标、已完成、关键结论/文件路径、待办、注意事项"},
+					"path":    map[string]any{"type": "string", "description": "可选：本地文本文件路径，读取其内容一并写入交接文档"},
 				},
 				"required": []any{},
 			},
@@ -77,14 +127,37 @@ func ToolsSchema() []map[string]any {
 
 // ---------- 原生工具实现 ----------
 
+// askOptionsSchema ask_user 的选项 schema（字符串或 {label,value,description,next}）。
+func askOptionsSchema() map[string]any {
+	return map[string]any{
+		"type":        "array",
+		"description": "选项数组，1~20 项；元素可以是字符串或 {label, value?, description?, next?}",
+		"items": map[string]any{
+			"anyOf": []any{
+				map[string]any{"type": "string"},
+				map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"label":       map[string]any{"type": "string", "description": "显示文本"},
+						"value":       map[string]any{"type": "string", "description": "可选：选项值（与 label 不同时返回）"},
+						"description": map[string]any{"type": "string", "description": "可选：补充说明"},
+						"next":        map[string]any{"type": "array", "description": "分支追问：该选项被选中后继续问的问题数组（结构同 questions 元素，最多 4 层）", "items": map[string]any{"type": "object"}},
+					},
+					"required": []any{"label"},
+				},
+			},
+		},
+	}
+}
+
 // GetSystemInfo 获取系统信息
 func GetSystemInfo() map[string]any {
 	info := map[string]any{
-		"os":            runtime.GOOS,
-		"os_release":    "",
-		"machine":       runtime.GOARCH,
-		"processor":     "",
-		"go_version":    runtime.Version(),
+		"os":             runtime.GOOS,
+		"os_release":     "",
+		"machine":        runtime.GOARCH,
+		"processor":      "",
+		"go_version":     runtime.Version(),
 		"python_version": "",
 	}
 	if runtime.GOOS == "windows" {
@@ -346,6 +419,10 @@ func runTool(ctx context.Context, sink events.Sink, name string, args map[string
 	switch name {
 	case "get_system_info":
 		return envelope.Ok(GetSystemInfo())
+	case "ask_user":
+		return AskUser(args)
+	case "compress_context":
+		return CompressContext(stringOf(args["content"]), stringOf(args["path"]), SessionIDFromContext(ctx))
 	case "execute_system_command":
 		return ExecuteSystemCommand(stringOf(args["command"]))
 	case "skill":
