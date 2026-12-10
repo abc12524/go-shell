@@ -124,7 +124,7 @@ func TestSafeSID(t *testing.T) {
 		"":            "_default",
 		"abc-123_x.y": "abc-123_x.y",
 		"a/b\\c:d":    "a_b_c_d",
-		"中文会话":        "中文会话",
+		"中文会话":        "____",
 	}
 	for in, want := range cases {
 		if got := safeSID(in); got != want {

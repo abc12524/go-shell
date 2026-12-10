@@ -26,7 +26,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode"
 )
 
 const (
@@ -61,15 +60,17 @@ func inboxDir() string {
 	return filepath.Join(home, ".nohup_run", "inbox")
 }
 
-// safeSID session → 文件名。规则与 Python 侧一致：非字母数字._- 一律换下划线，截 100。
-// 用 unicode 判定（中文 session 名两边都保留），否则同一份文件两边名字对不上。
+// safeSID session → 文件名。规则必须与另外三处**逐字节一致**（worker 的写端、
+// core/notify.py、src/notify.c 都是 ASCII 白名单）：写端宽一点、读端窄一点，
+// 文件就会「明明写进去了却读不出来」，是最难查的一类错。
 func safeSID(sid string) string {
 	if sid == "" {
 		return "_default"
 	}
 	var b strings.Builder
 	for _, r := range sid {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '.' || r == '-' {
+		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			r == '_' || r == '.' || r == '-' {
 			b.WriteRune(r)
 		} else {
 			b.WriteRune('_')
