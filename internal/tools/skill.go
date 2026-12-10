@@ -5,6 +5,7 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -228,7 +229,7 @@ func registryNames(registry map[string]*SkillMeta) string {
 }
 
 // executeSkill 子进程执行 skill（python3 <内嵌runner.py> <root> <module> <json>）
-func executeSkill(name string, arguments map[string]any) string {
+func executeSkill(name string, arguments map[string]any, sessionID string) string {
 	registry := ScanRegistry()
 	if _, ok := registry[name]; !ok {
 		return envelope.Error(fmt.Sprintf("未知 skill '%s'，可用: %s", name, registryNames(registry)), "unknown_skill")
@@ -238,6 +239,17 @@ func executeSkill(name string, arguments map[string]any) string {
 		return envelope.Error("skill runner 准备失败 - "+err.Error(), "internal")
 	}
 	defer cleanup()
+	// 会话归属：技能拿不到本进程的 session，唯一路径是随参数传进去。技能把它写进
+	// 任务元数据，完成事件才能回到正确的会话收件箱（见 internal/notify）。
+	// `_ctx` 是保留参数，技能可以忽略。
+	if sessionID != "" {
+		if arguments == nil {
+			arguments = map[string]any{}
+		}
+		if _, exists := arguments["_ctx"]; !exists {
+			arguments["_ctx"] = map[string]any{"session_id": sessionID}
+		}
+	}
 	argsJSON, _ := json.Marshal(arguments)
 	// runner 把 argv[1] 加进 sys.path 后按包路径导入模块。默认 skill 目录就叫
 	// skill/，模块路径 skill.<名>.skill；配置了自定义 SKILL_DIR 时以目录名作
@@ -302,7 +314,7 @@ func getUsage(name string) string {
 }
 
 // SkillTool skill 合集入口：查询或执行
-func SkillTool(all bool, skillName string, arguments any, hasArgs bool) string {
+func SkillTool(all bool, skillName string, arguments any, hasArgs bool, ctx context.Context) string {
 	if all {
 		skills := DisclosedSkills()
 		return envelope.Ok(map[string]any{"count": len(skills), "skills": skills})
@@ -313,7 +325,7 @@ func SkillTool(all bool, skillName string, arguments any, hasArgs bool) string {
 			if !ok {
 				args = map[string]any{}
 			}
-			return executeSkill(skillName, args)
+			return executeSkill(skillName, args, SessionIDFromContext(ctx))
 		}
 		return getUsage(skillName)
 	}

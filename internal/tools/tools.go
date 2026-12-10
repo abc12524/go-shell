@@ -432,7 +432,7 @@ func runTool(ctx context.Context, sink events.Sink, name string, args map[string
 		}
 		skillName := stringOf(args["skill"])
 		arguments, hasArgs := args["arguments"]
-		return SkillTool(all, skillName, arguments, hasArgs)
+		return SkillTool(all, skillName, arguments, hasArgs, ctx)
 	case "skill_hub":
 		return SkillHub(stringOf(args["action"]), stringOf(args["name"]))
 	default:

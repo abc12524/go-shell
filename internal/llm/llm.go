@@ -20,6 +20,7 @@ import (
 	"go-shell/internal/db"
 	"go-shell/internal/events"
 	"go-shell/internal/interject"
+	"go-shell/internal/notify"
 	"go-shell/internal/recall"
 	"go-shell/internal/tlsconfig"
 	"go-shell/internal/toolcall"
@@ -857,6 +858,16 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 				}
 				toolRounds = 0
 			}
+		}
+
+		// ---- 后台事件：本轮跑到一半，之前 run 的任务完成了 → 立刻让模型看见 ----
+		// 与轮次开始同一个通道（internal/notify），区别只是取用时机更早一点。
+		if bg := notify.Take(sessionID); bg != "" {
+			bgMsg := map[string]any{"role": db.InsertUserRole, "content": bg}
+			messages = append(messages, bgMsg)
+			newHistoryMsgs = append(newHistoryMsgs, bgMsg)
+			persist(sessionID, ovSessionID, []map[string]any{bgMsg})
+			events.Warning(sink, "已注入后台任务状态更新", "background_task")
 		}
 
 		// step 注入：工具结果回来后基于完整批次重新检索

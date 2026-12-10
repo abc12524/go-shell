@@ -15,6 +15,7 @@ import (
 	"go-shell/internal/config"
 	"go-shell/internal/db"
 	"go-shell/internal/events"
+	"go-shell/internal/notify"
 	"go-shell/internal/interject"
 	"go-shell/internal/llm"
 	"go-shell/internal/recall"
@@ -429,6 +430,15 @@ func RunTurn(ctx context.Context, opts *Options, sink events.Sink) (string, erro
 	blocks = append(blocks, takeUserTipsBlock(sessionID))
 
 	injectTurnContext(sessionID, turnNo, blocks)
+
+	// 后台任务状态：技能（nohup_run）跑完会往 inbox 写事件，这里取出来注入。
+	// 跨轮的主战场就在这里——上一轮 run 出去的长任务跑完了，用户这次开口时模型
+	// 该直接看到结果，而不是等它自己想起来去 status。取走即消费，不会重复注入。
+	if bg := notify.Take(sessionID); bg != "" {
+		db.AppendMessages(sessionID, []map[string]any{{"role": db.InsertUserRole, "content": bg}})
+		events.Warning(sink, "已注入后台任务状态更新", "background_task")
+	}
+
 	if hasHandoff {
 		db.ApplyHandoff(handoff.UID, sessionID)
 	}
