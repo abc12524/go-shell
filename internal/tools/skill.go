@@ -228,6 +228,17 @@ func registryNames(registry map[string]*SkillMeta) string {
 	return strings.Join(names, ", ")
 }
 
+// wantsCtx 该 skill 是否需要会话上下文：只有 config.SkillCtxSkills 名单内的才注入
+// `_ctx`。名单为空 = 谁都不注入（技能若需要自行从自己的任务元数据里取）。
+func wantsCtx(name string) bool {
+	for _, n := range config.SkillCtxSkills {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
 // executeSkill 子进程执行 skill（python3 <内嵌runner.py> <root> <module> <json>）
 func executeSkill(name string, arguments map[string]any, sessionID string) string {
 	registry := ScanRegistry()
@@ -241,8 +252,9 @@ func executeSkill(name string, arguments map[string]any, sessionID string) strin
 	defer cleanup()
 	// 会话归属：技能拿不到本进程的 session，唯一路径是随参数传进去。技能把它写进
 	// 任务元数据，完成事件才能回到正确的会话收件箱（见 internal/notify）。
-	// `_ctx` 是保留参数，技能可以忽略。
-	if sessionID != "" {
+	// 只注入给名单内的技能（config.SkillCtxSkills，默认 nohup_run）：其余技能保持
+	// 模型原始参数不变，`edit` 这类严格校验参数名的技能不会被多出的键绊倒。
+	if sessionID != "" && wantsCtx(name) {
 		if arguments == nil {
 			arguments = map[string]any{}
 		}

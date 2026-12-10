@@ -171,6 +171,11 @@ var (
 	// 显式写成别的路径（系统解释器、别的 venv）则完全按配置走。
 	PythonBin string
 
+	// SkillCtxSkills 需要会话上下文的 skill 名单（SKILL_CTX_SKILLS，逗号分隔，
+	// 默认 nohup_run）。只有名单内的 skill 会被注入保留参数 `_ctx`；其余 skill
+	// 拿到的 arguments 与模型发来的完全一致，严格校验参数也不会被多出的键绊倒。
+	SkillCtxSkills []string
+
 	// ===== 目录（相对路径按 ProjectRoot 解析）=====
 	DataDir     string // 数据目录（SQLite 默认落这里；默认 <配置根>/data）
 	SkillDirCfg string // skill 脚本目录（默认 <配置根>/skill）
@@ -466,6 +471,19 @@ func ParseExtraHeaders(text string) map[string]string {
 			continue
 		}
 		out[key] = strings.TrimSpace(part[eq+1:])
+	}
+	return out
+}
+
+// splitNames 解析逗号（或空白）分隔的名字列表，空项丢弃；结果永远非 nil。
+func splitNames(text string) []string {
+	out := []string{}
+	for _, part := range strings.FieldsFunc(text, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t'
+	}) {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
 	}
 	return out
 }
@@ -771,6 +789,7 @@ func Load() {
 		}
 	}
 	SkillDirCfg = resolveDir(envMap, "SKILL_DIR", filepath.Join(ConfigHome, "skill"))
+	SkillCtxSkills = splitNames(str(envMap, "SKILL_CTX_SKILLS", "nohup_run"))
 
 	MaxAPIAttempts = integer(envMap, "MAX_API_ATTEMPTS", 4)
 	if MaxAPIAttempts < 1 {
