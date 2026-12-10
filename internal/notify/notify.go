@@ -136,6 +136,14 @@ func buildBlock(evs []Event) string {
 		if ev.Elapsed != nil {
 			b.WriteString(" " + fmtDur(*ev.Elapsed))
 		}
+		// 错误原因压在摘要行里（换行必须抹平，否则块结构被撑乱）
+		if ev.Error != "" {
+			msg := strings.ReplaceAll(strings.ReplaceAll(ev.Error, "\n", " "), "\r", " ")
+			if r := []rune(msg); len(r) > 160 {
+				msg = string(r[:160])
+			}
+			b.WriteString(" " + msg)
+		}
 		b.WriteString("\n")
 
 		// 技能给的正文优先：那是它按自己的口径渲染好的结果
