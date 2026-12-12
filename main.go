@@ -118,7 +118,7 @@ func main() {
 		}
 		return
 	}
-	// -I/-D：远程 skill 管理
+	// -I/-D/-U：远程 skill 管理
 	if opts.HubAction != "" {
 		text, code := chat.HubText(opts.HubAction, opts.HubNames)
 		fmt.Print(text)

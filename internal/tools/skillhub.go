@@ -321,13 +321,21 @@ func collectViaTarball(path string) ([][2]string, error) {
 
 // Install 下载并安装指定 skill
 func Install(name string) (map[string]any, error) {
+	return installWithIndex(name, nil)
+}
+
+// installWithIndex 安装实现；index 为 nil 时自行拉取，批量更新时复用外层索引。
+func installWithIndex(name string, index []map[string]any) (map[string]any, error) {
 	name = strings.TrimSpace(name)
 	if !safeSkillName(name) {
 		return nil, fmt.Errorf("非法 skill名 '%s'", name)
 	}
-	index, err := FetchIndex()
-	if err != nil {
-		return nil, err
+	if index == nil {
+		var err error
+		index, err = FetchIndex()
+		if err != nil {
+			return nil, err
+		}
 	}
 	var entry map[string]any
 	for _, s := range index {
@@ -368,6 +376,7 @@ func Install(name string) (map[string]any, error) {
 
 	var written []string
 	total := 0
+	hashes := map[string]string{}
 	for _, f := range files {
 		rel := safeRelPath(f[0])
 		if rel == "" {
@@ -380,6 +389,9 @@ func Install(name string) (map[string]any, error) {
 		}
 		written = append(written, rel)
 		total += len(f[1])
+		if !isLocalConf(rel) {
+			hashes[rel] = blobSHA([]byte(f[1]))
+		}
 	}
 	if len(written) == 0 {
 		os.RemoveAll(tmpDir)
@@ -422,9 +434,11 @@ func Install(name string) (map[string]any, error) {
 			configCreated = true
 		}
 	}
+	writeHubMeta(destDir, name, entry, hashes)
+	version, _ := entry["version"].(string)
 	requires, _ := entry["requires"].([]any)
 	return map[string]any{
-		"name": name, "path": destDir, "source": source, "files": written,
+		"name": name, "version": version, "path": destDir, "source": source, "files": written,
 		"bytes": total, "config_created": configCreated,
 		"config_preserved": preservedNames, "requires": requires,
 	}, nil

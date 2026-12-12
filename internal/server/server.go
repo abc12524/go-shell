@@ -56,7 +56,7 @@ func parseRequest(r *http.Request) (*chat.Options, error) {
 		opts.Question = strings.TrimSpace(v)
 	}
 	// args 列表只允许数据面参数（-n / -s / -m），不能把 HTTP 层变成任意 CLI 入口：
-	// -u / -I / -D / -S / -k 一律 400，否则拿到端口就能装/删技能、改 Key。
+	// -u / -I / -D / -U / -S / -k 一律 400，否则拿到端口就能装/删/改技能、改 Key。
 	if rawArgs, ok := data["args"].([]any); ok {
 		argv, err := sanitizeRequestArgs(rawArgs)
 		if err != nil {

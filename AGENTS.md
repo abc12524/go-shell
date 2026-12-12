@@ -36,7 +36,8 @@ internal/
     runner.go, runner.py   skill 执行 shim（内嵌，运行期落到临时目录）
     proc_*.go              子进程树超时击杀（Unix 进程组 / Windows taskkill /T）
     charset.go             Windows GBK→UTF-8 修正
-    skillhub.go            远程 skill 仓库（GitHub / Gitea）列表 / 安装 / 卸载
+    skillhub.go            远程 skill 仓库（GitHub / Gitea）列表 / 安装 / 卸载 / 更新
+    skillhub_meta.go       .hub.json 安装记录：版本、来源、文件 blob SHA、增量更新判断
   events/                  语义事件层：Sink 接口、Terminal 渲染（render.go）、Channel（SSE）
   envelope/                工具结果信封 {"status":"ok",...} / {"status":"error",...}
   db/                      存储层：SQLite 唯一读写源 + MySQL 幂等同步副本
@@ -100,6 +101,9 @@ main / server（传输层）
   ——Windows 中文环境下 skill 子进程输出是 GBK，不过这一层就是乱码 + JSON 解析失败。
 - skill 头部注释（`# skill:` / `# description:` / `# status:` / `# usage:`）是注册表唯一来源，
   格式改动要同时改 `skill.go` 的正则与 `SetStatus` 的回写逻辑。
+- 安装/更新在 `skill/<名称>/.hub.json` 记录版本、来源与文件 blob SHA；`-U` 用
+  `CheckUpdate` 先比版本、再按 Contents API 的目录 sha 比对，未变化不下载。该文件以 `.`
+  开头，注册器跳过；不要把它纳入 skill 分发内容。
 
 ### 3.4 配置
 
@@ -168,6 +172,7 @@ gofmt -l .            # 有输出即未格式化：gofmt -w .
 
 # 本地试跑
 go run . "你好"
+go run . -U                          # 更新已装 skill（不带名称=全部）
 go run . server                     # 服务端（SERVER_HOST / SERVER_PORT）
 go run . -h nuc5 "看看磁盘"          # 远程客户端（REMOTE_HOSTS 里的别名）
 

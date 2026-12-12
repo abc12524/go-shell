@@ -24,6 +24,7 @@ cp .env.example .env          # 首次：填 API Key 等
 ./go-shell -s / -s <id>        # 列会话 / 继续指定会话
 ./go-shell -S / -S <名称>      # 列 skill / 切换 disable
 ./go-shell -I / -I <名称> / -D <名称>   # 远程 skill 列表 / 安装 / 删除
+./go-shell -U / -U <名称...>   # 更新已装 skill（不带名称=全部；版本/文件未变自动跳过）
 ./go-shell -k <key> / -m <model>        # 改 API Key / 模型，写回当前配置文件
 ./go-shell -c /path/to/.env server      # 启动 API
 ./go-shell -u                  # 自更新：查最新 Release → 下载本平台包 → 校验 → 替换自身

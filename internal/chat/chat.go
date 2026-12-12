@@ -35,7 +35,7 @@ type Options struct {
 
 	SkillStatus [2]string // [名称, enable|disable]
 	ShowSkills  bool
-	HubAction   string // "" | list | install | delete
+	HubAction   string // "" | list | install | delete | update
 	HubNames    []string
 }
 
@@ -48,6 +48,8 @@ const UsageText = `使用方法：go-shell [选项] [问题]
   -S, --skill [名称] [enable|disable] → 不带参数：列出全部 skill 及 status
   -I, --install [名称...] → 列出远程可装 skill / 安装指定 skill
   -D, --delete <名称...> → 删除已安装的本地 skill 文件夹
+  -U, --update-skills [名称...] → 更新已安装 skill（不带名称=全部；版本/文件未变自动跳过）
+                      名称错误只报该条，其余照常更新
   -k, --key <key>    → 覆盖 DEEPSEEK_API_KEY，并写回配置文件
   -m, --model <name> → 覆盖 DEEPSEEK_MODEL，并写回配置文件
   -c, --config <路径> → 指定配置文件（默认 ~/.config/go-shell/go.config）
@@ -120,6 +122,17 @@ func ParseArgs(argv []string) (*Options, string) {
 			} else {
 				return opts, "-D/--delete 需要指定 skill 名称（可用 -S 查看已装 skill）"
 			}
+		case "-U", "--update-skills":
+			var names []string
+			j := i + 1
+			for j < len(argv) && !strings.HasPrefix(argv[j], "-") {
+				names = append(names, argv[j])
+				j++
+			}
+			// 不带名称 = 更新全部已装 skill
+			opts.HubAction = "update"
+			opts.HubNames = names
+			i = j
 		case "-s", "--session":
 			if i+1 < len(argv) && !strings.HasPrefix(argv[i+1], "-") {
 				opts.SessionID = argv[i+1]
@@ -541,7 +554,7 @@ func SkillsText() string {
 	return b.String()
 }
 
-// HubText 处理 -I/-D 动作，返回输出文本
+// HubText 处理 -I/-D/-U 动作，返回输出文本
 func HubText(action string, names []string) (string, int) {
 	switch action {
 	case "list":
@@ -581,6 +594,79 @@ func HubText(action string, names []string) (string, int) {
 				continue
 			}
 			fmt.Fprintf(&b, "已删除 skill '%s'\n", res["name"])
+		}
+		return b.String(), failed
+	case "update":
+		index, err := tools.FetchIndex()
+		if err != nil {
+			return err.Error(), 1
+		}
+		entries := map[string]map[string]any{}
+		byLower := map[string]string{}
+		for _, s := range index {
+			if n, _ := s["name"].(string); strings.TrimSpace(n) != "" {
+				entries[n] = s
+				byLower[strings.ToLower(n)] = n
+			}
+		}
+		var b strings.Builder
+		var targets []string
+		failed, skipped := 0, 0
+		if len(names) > 0 {
+			for _, raw := range names {
+				canonical := byLower[strings.ToLower(raw)]
+				if _, ok := entries[raw]; ok {
+					canonical = raw
+				}
+				if canonical == "" {
+					fmt.Fprintf(&b, "远程仓库没有 skill '%s'（可用 go-shell -I 查看全部）\n", raw)
+					failed++
+					continue
+				}
+				if !contains(targets, canonical) {
+					targets = append(targets, canonical)
+				}
+			}
+		} else {
+			for n := range entries {
+				if tools.IsInstalled(n) {
+					targets = append(targets, n)
+				}
+			}
+			sort.Strings(targets)
+			if len(targets) == 0 {
+				return "暂无已安装的 skill（可用 go-shell -I 安装）\n", 0
+			}
+		}
+		for _, n := range targets {
+			plan, err := tools.CheckUpdate(n, index)
+			if err != nil {
+				fmt.Fprintf(&b, "更新失败 '%s'：%v\n", n, err)
+				failed++
+				continue
+			}
+			needs, _ := plan["needs_update"].(bool)
+			if !needs {
+				skipped++
+				if len(names) > 0 {
+					fmt.Fprintf(&b, "skill '%s' %v\n", n, plan["reason"])
+				}
+				continue
+			}
+			if modified, _ := plan["local_modified"].([]string); len(modified) > 0 {
+				fmt.Fprintf(&b, "注意 '%s' 有本地改动，将覆盖：%s\n", n, strings.Join(modified, ", "))
+			}
+			res, err := tools.Update(n, index)
+			if err != nil {
+				fmt.Fprintf(&b, "更新失败 '%s'：%v\n", n, err)
+				failed++
+				continue
+			}
+			files, _ := res["files"].([]string)
+			fmt.Fprintf(&b, "已更新 skill '%s'（%v，%d 个文件）\n", n, plan["reason"], len(files))
+		}
+		if len(names) == 0 && skipped > 0 {
+			fmt.Fprintf(&b, "%d 个 skill 已是最新\n", skipped)
 		}
 		return b.String(), failed
 	case "install":
@@ -676,6 +762,9 @@ func RemoteArgs(o *Options) []string {
 		args = append(args, o.HubNames...)
 	case "delete":
 		args = append(args, "-D")
+		args = append(args, o.HubNames...)
+	case "update":
+		args = append(args, "-U")
 		args = append(args, o.HubNames...)
 	}
 	return args
