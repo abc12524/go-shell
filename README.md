@@ -26,6 +26,11 @@ cp .env.example .env          # 首次：填 API Key 等
 ./go-shell -I / -I <名称> / -D <名称>   # 远程 skill 列表 / 安装 / 删除
 ./go-shell -U / -U <名称...>   # 更新已装 skill（不带名称=全部；版本/文件未变自动跳过）
 ./go-shell -k <key> / -m <model>        # 改 API Key / 模型，写回当前配置文件
+./go-shell --todo [动作]              # 不调模型操作当前/指定(-s)会话 todo：
+                                      #   list（默认）/ add <内容> / update <编号> <状态|内容> /
+                                      #   content <编号> <内容> / status <编号> <状态> /
+                                      #   done|cancel|pending|in_progress <编号> / delete <编号>
+./go-shell --summary [动作]           # 查看/编辑摘要：get [版本]（默认最新）/ edit / set <内容>
 ./go-shell -c /path/to/.env server      # 启动 API
 ./go-shell -u                  # 自更新：查最新 Release → 下载本平台包 → 校验 → 替换自身
 ./go-shell -h nuc5 "你好"       # 连 nuc5，内容在本终端输出
@@ -170,6 +175,10 @@ go-shell -h 192.168.30.181:8018 "…"  # 不配别名，直接写地址（沿用
 | `POST /chat/stream` | SSE 流式对话 |
 | `POST /interject` | 中途插话 |
 | `GET /interject/status` | `{access_required, grace, turn_id}`，判断能否插话 |
+| `GET/POST /sessions/{id}/todo`（及 `/todos`） | 列出 / 新增 todo；`/threads/{thread_id}/...` 同样支持 |
+| `PATCH/PUT/DELETE /sessions/{id}/todo/{item_id}` | 更新 / 删除 todo；`item_id` 支持 `#N`、`N` 或 uid |
+| `GET/PUT/POST/PATCH /sessions/{id}/summary`（及 `/summaries`） | 查看 / 保存摘要版本（`base_version` 乐观锁） |
+| `GET /sessions/{id}/summary/{version}` | 查看指定摘要版本；`/threads/{thread_id}/...` 同上 |
 
 `/chat/stream` 事件：`start/done/error/content/reasoning/tool_call/tool_result/usage/
 question/db/session/memory/tool_round/continuing/warning/search/log/turn/interject/todo_changed/summary_changed`，

@@ -436,15 +436,21 @@ func handlerHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, map[string]any{"status": "ok", "service": "shell-tool-api"})
 }
 
-// Run 启动 HTTP 服务
-func Run() error {
-	tools.SetAPIMode(true)
+func newMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", handlerHealth)
 	mux.HandleFunc("/chat", withAccess(handlerChat))
 	mux.HandleFunc("/chat/stream", withAccess(handlerStream))
 	mux.HandleFunc("/interject", withAccess(handlerInterject))
 	mux.HandleFunc("/interject/status", withAccess(handlerInterjectStatus))
+	registerWorkRoutes(mux)
+	return mux
+}
+
+// Run 启动 HTTP 服务
+func Run() error {
+	tools.SetAPIMode(true)
+	mux := newMux()
 
 	if err := chat.EnsureDB(events.NewTerminal()); err != nil {
 		return fmt.Errorf("数据库初始化失败：%v", err)

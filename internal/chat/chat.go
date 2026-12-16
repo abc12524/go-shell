@@ -37,6 +37,9 @@ type Options struct {
 	ShowSkills  bool
 	HubAction   string // "" | list | install | delete | update
 	HubNames    []string
+
+	TodoAction    *TodoAction    // --todo / -T 系列
+	SummaryAction *SummaryAction // --summary 系列
 }
 
 // UsageText 帮助文本（对应 dp.py USAGE）
@@ -52,6 +55,13 @@ const UsageText = `使用方法：go-shell [选项] [问题]
                       名称错误只报该条，其余照常更新
   -k, --key <key>    → 覆盖 DEEPSEEK_API_KEY，并写回配置文件
   -m, --model <name> → 覆盖 DEEPSEEK_MODEL，并写回配置文件
+  --todo [动作]      → 不调用模型直接操作当前/指定(-s)会话的 todo：
+                      list（默认）| add <内容> | update <编号> <状态|内容> |
+                      content <编号> <内容> | status <编号> <状态> |
+                      done/cancel/pending/in_progress <编号> | delete <编号>
+  --summary [动作]   → 不调用模型查看/编辑摘要：
+                      get [版本]（默认查看当前最新）| edit（编辑器保存，带版本冲突检测）|
+                      set <内容>
   -c, --config <路径> → 指定配置文件（默认 ~/.config/go-shell/go.config）
   -u, --update → 检查并更新到最新 Release（下载本平台的包，校验后替换二进制）
                      源默认 GitHub；内网可用 UPDATE_API 指到自建 Gitea 的 release 接口
@@ -68,6 +78,7 @@ const UsageText = `使用方法：go-shell [选项] [问题]
 func ParseArgs(argv []string) (*Options, string) {
 	opts := &Options{}
 	var questionParts []string
+	var unknownFlags []string
 	i := 0
 	for i < len(argv) {
 		a := argv[i]
@@ -158,9 +169,38 @@ func ParseArgs(argv []string) (*Options, string) {
 		case "-u", "--update":
 			opts.Update = true
 			i++
+		case "--todo", "-T", "--todo-list", "--todo-add", "--todo-update", "--todo-delete":
+			action, next, errMsg := parseTodoAction(argv, i, a)
+			if errMsg != "" {
+				return opts, errMsg
+			}
+			opts.TodoAction = action
+			i = next
+		case "--summary", "--summary-get", "--summary-edit", "--summary-set":
+			action, next, errMsg := parseSummaryAction(argv, i, a)
+			if errMsg != "" {
+				return opts, errMsg
+			}
+			opts.SummaryAction = action
+			i = next
 		default:
 			questionParts = append(questionParts, a)
+			if strings.HasPrefix(a, "-") {
+				unknownFlags = append(unknownFlags, a)
+			}
 			i++
+		}
+	}
+	if len(unknownFlags) > 0 {
+		allDash := true
+		for _, p := range questionParts {
+			if !strings.HasPrefix(p, "-") {
+				allDash = false
+				break
+			}
+		}
+		if allDash {
+			return opts, fmt.Sprintf("未知选项 '%s'", unknownFlags[0])
 		}
 	}
 	opts.Question = strings.Join(questionParts, " ")

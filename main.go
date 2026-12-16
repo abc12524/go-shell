@@ -1,9 +1,10 @@
 // go-shell — shell-tool 的 Go 实现（单二进制）
 //
 // 用法：
-//   go-shell [选项] [问题]        本机对话（同 Python dp.py）
-//   go-shell server              远程服务端模式：启动 HTTP API（SERVER_HOST/SERVER_PORT）
-//   go-shell -h <别名> [问题]     远程客户端模式：连远端 server，内容在本终端输出
+//
+//	go-shell [选项] [问题]        本机对话（同 Python dp.py）
+//	go-shell server              远程服务端模式：启动 HTTP API（SERVER_HOST/SERVER_PORT）
+//	go-shell -h <别名> [问题]     远程客户端模式：连远端 server，内容在本终端输出
 package main
 
 import (
@@ -136,6 +137,34 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Print(chat.ListSessionsText())
+		return
+	}
+
+	// --todo / --summary：不调用模型、不创建会话的直接操作
+	if opts.TodoAction != nil {
+		sink := events.NewTerminal()
+		if err := chat.EnsureDB(sink); err != nil {
+			fmt.Fprintf(os.Stderr, "数据库初始化失败：%v\n", err)
+			os.Exit(1)
+		}
+		text, code := chat.RunTodoCLI(opts, sink)
+		fmt.Print(text)
+		if code != 0 {
+			os.Exit(code)
+		}
+		return
+	}
+	if opts.SummaryAction != nil {
+		sink := events.NewTerminal()
+		if err := chat.EnsureDB(sink); err != nil {
+			fmt.Fprintf(os.Stderr, "数据库初始化失败：%v\n", err)
+			os.Exit(1)
+		}
+		text, code := chat.RunSummaryCLI(opts, sink)
+		fmt.Print(text)
+		if code != 0 {
+			os.Exit(code)
+		}
 		return
 	}
 
