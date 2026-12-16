@@ -91,6 +91,14 @@ SERVER_PORT=8000
 SERVER_TLS_CERT=        # 可选：HTTPS 证书（PEM 路径），与下面一项同时配置
 SERVER_TLS_KEY=         # 可选：HTTPS 私钥（PEM 路径）；自签证书可直接用
 API_ACCESS_KEY=         # 全局验证码：≥8 位生效，留空或过短 = 不校验
+SSE_HEARTBEAT_INTERVAL=15  # SSE 心跳保活间隔（秒）
+CHAT_SYNC_TIMEOUT=120   # /chat 同步等待上限（秒），超时取消任务并 504
+TASK_MAX_WORKERS=2      # 异步任务并发 worker 数
+TASK_MAX_QUEUE=16       # 异步任务排队上限，满时 429
+TASK_EVENT_BUFFER=2000  # 单任务事件 ring buffer 条数（SSE 可续传）
+TASK_TTL_SECONDS=1800   # 任务完成后保留时长（秒）
+TASK_MAX_RETAINED=100   # 最多保留任务数
+TASK_CONTINUE_ON_DISCONNECT=true  # SSE 断开后任务是否继续执行
 
 TLS_CA_FILE=            # 出站 HTTPS 额外信任的 CA（PEM）；适配内网自签服务
 TLS_INSECURE_SKIP_VERIFY=false  # true=跳过证书校验（仅调试；生产优先用 CA）
@@ -171,10 +179,14 @@ go-shell -h 192.168.30.181:8018 "…"  # 不配别名，直接写地址（沿用
 | 接口 | 说明 |
 |---|---|
 | `GET /health` | 健康检查，免鉴权 |
-| `POST /chat` | 同步对话，`{"question":"...","new":false}` |
-| `POST /chat/stream` | SSE 流式对话 |
-| `POST /interject` | 中途插话 |
-| `GET /interject/status` | `{access_required, grace, turn_id}`，判断能否插话 |
+| `POST /chat` | 同步对话，`{"question":"...","new":false}`（内部提交任务，返回含 `task_id`） |
+| `POST /chat/stream` | SSE 流式对话；请求体带 `task_id` 续传既有任务 |
+| `GET /chat/stream?task_id=...` | SSE 续传既有任务（支持 `Last-Event-ID` 请求头 / `last_event_id` 参数） |
+| `GET /tasks` | 任务列表（`{status, tasks:[...]}`） |
+| `GET /tasks/<id>` | 单个任务信息；不存在 404 |
+| `POST /tasks/<id>/cancel` | 取消任务（queued/running），返回任务信息 + `cancelled` |
+| `POST /interject` | 中途插话（可用 `turn_id` / `task_id` / `session` 定位轮次） |
+| `GET /interject/status` | `{access_required, grace, turn_id, task_id, session}`，判断能否插话 |
 | `GET/POST /sessions/{id}/todo`（及 `/todos`） | 列出 / 新增 todo；`/threads/{thread_id}/...` 同样支持 |
 | `PATCH/PUT/DELETE /sessions/{id}/todo/{item_id}` | 更新 / 删除 todo；`item_id` 支持 `#N`、`N` 或 uid |
 | `GET/PUT/POST/PATCH /sessions/{id}/summary`（及 `/summaries`） | 查看 / 保存摘要版本（`base_version` 乐观锁） |
@@ -182,7 +194,8 @@ go-shell -h 192.168.30.181:8018 "…"  # 不配别名，直接写地址（沿用
 
 `/chat/stream` 事件：`start/done/error/content/reasoning/tool_call/tool_result/usage/
 question/db/session/memory/tool_round/continuing/warning/search/log/turn/interject/todo_changed/summary_changed`，
-`: heartbeat` 为保活注释。`turn` 给出本轮 id，插话时用它指定目标轮次。
+`: heartbeat` 为保活注释。每条 SSE 事件带 `id: <n>` 与 `task_id` 字段，可凭游标断线续传；
+`turn` 给出本轮 id，插话时用它指定目标轮次。
 
 ## 中途插话
 
