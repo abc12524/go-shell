@@ -48,11 +48,7 @@ func workJSONError(w http.ResponseWriter, status int, msg, code string, extra ma
 func workErrorResponse(w http.ResponseWriter, err error) {
 	var vc *db.VersionConflict
 	if errors.As(err, &vc) {
-		extra := map[string]any{"current_version": vc.CurrentVersion}
-		if vc.HasExpected {
-			extra["expected_version"] = vc.ExpectedVersion
-		}
-		workJSONError(w, 409, vc.Message, "version_conflict", extra)
+		workJSONError(w, 409, vc.Message, "version_conflict", map[string]any{"current_version": vc.CurrentVersion})
 		return
 	}
 	var wse *db.WorkStateError

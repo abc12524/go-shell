@@ -221,15 +221,11 @@ func newSessionID() string {
 }
 
 // ResolveSession 确定会话，返回 (sessionID, isNew)。
-// 有待生效交接且未显式 -s 时强制新开会话并接走交接。
+// 不消费待生效交接（对应 Python resolve_session 无 handoff 参数的路径：-n 只开新会话、
+// 服务端 action 快速路径）；对话主流程 RunTurn 会自行查 pending handoff 并传
+// ResolveSessionWithHandoff。
 func ResolveSession(opts *Options) (string, bool, string) {
-	var handoff *db.Handoff
-	if opts.SessionID == "" {
-		if h, ok := db.PendingHandoff(); ok {
-			handoff = &h
-		}
-	}
-	return ResolveSessionWithHandoff(opts, handoff)
+	return ResolveSessionWithHandoff(opts, nil)
 }
 
 // ResolveSessionWithHandoff 确定会话：-s 指定会话 / -n 新开 / 默认复用活跃会话；
