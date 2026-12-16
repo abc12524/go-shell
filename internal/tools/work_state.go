@@ -81,8 +81,17 @@ func optionalBaseVersion(args map[string]any) (*int, string) {
 }
 
 func changedNumbers(v any) []int {
-	changes, ok := v.([]map[string]any)
-	if !ok {
+	var changes []map[string]any
+	switch list := v.(type) {
+	case []map[string]any:
+		changes = list
+	case []any:
+		for _, raw := range list {
+			if ch, ok := raw.(map[string]any); ok {
+				changes = append(changes, ch)
+			}
+		}
+	default:
 		return []int{}
 	}
 	nums := make([]int, 0, len(changes))
@@ -292,11 +301,17 @@ func todoAddItemsArg(args map[string]any) []any {
 		}
 		return nil
 	}
-	list, ok := items.([]any)
-	if !ok {
-		return nil
+	switch list := items.(type) {
+	case []any:
+		return list
+	case []map[string]any:
+		out := make([]any, 0, len(list))
+		for _, it := range list {
+			out = append(out, it)
+		}
+		return out
 	}
-	return list
+	return nil
 }
 
 func todoUpdateItemsArg(args map[string]any) []map[string]any {
@@ -463,9 +478,15 @@ func clipPendingText(text string, limit int) (string, bool) {
 func BuildTodoBlockFromItems(items []map[string]any, version int, counts map[string]int, maxItems, maxChars int) string {
 	if maxItems <= 0 {
 		maxItems = config.TodoInjectMaxItems
+		if maxItems <= 0 {
+			maxItems = 20
+		}
 	}
 	if maxChars <= 0 {
 		maxChars = config.TodoInjectMaxChars
+		if maxChars <= 0 {
+			maxChars = 2000
+		}
 	}
 	var inProgress, pending []map[string]any
 	for _, it := range items {

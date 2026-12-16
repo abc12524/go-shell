@@ -155,6 +155,58 @@ CREATE TABLE IF NOT EXISTS thread_handoffs (
 CREATE INDEX IF NOT EXISTS idx_handoff_pending ON thread_handoffs (applied, rev);
 `
 
+func tableColumns(conn *sql.DB, table string) (map[string]bool, error) {
+	rows, err := conn.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		cols[name] = true
+	}
+	return cols, rows.Err()
+}
+
+func migrateLegacyColumns(conn *sql.DB) error {
+	msgCols, err := tableColumns(conn, "chat_messages")
+	if err != nil {
+		return err
+	}
+	for _, col := range []struct {
+		name string
+		ddl  string
+	}{
+		{"reasoning_content", "ALTER TABLE chat_messages ADD COLUMN reasoning_content TEXT"},
+		{"output_items_json", "ALTER TABLE chat_messages ADD COLUMN output_items_json TEXT"},
+		{"uid", "ALTER TABLE chat_messages ADD COLUMN uid TEXT"},
+		{"synced", "ALTER TABLE chat_messages ADD COLUMN synced INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if msgCols[col.name] {
+			continue
+		}
+		if _, err := conn.Exec(col.ddl); err != nil {
+			return err
+		}
+	}
+	sessCols, err := tableColumns(conn, "chat_sessions")
+	if err != nil {
+		return err
+	}
+	if !sessCols["synced"] {
+		if _, err := conn.Exec("ALTER TABLE chat_sessions ADD COLUMN synced INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ResolveBackend 初始化 SQLite，并在配置允许时开启 MySQL 同步
 func ResolveBackend(sink events.Sink) error {
 	mu.Lock()
@@ -168,6 +220,9 @@ func ResolveBackend(sink events.Sink) error {
 	}
 	if _, err := conn.Exec(sqliteSchema); err != nil {
 		return fmt.Errorf("SQLite 建表失败: %w", err)
+	}
+	if err := migrateLegacyColumns(conn); err != nil {
+		return fmt.Errorf("SQLite 迁移旧表结构失败: %w", err)
 	}
 	// 旧数据补 uid + 唯一索引
 	conn.Exec("UPDATE chat_messages SET uid = 'legacy-' || id WHERE uid IS NULL OR uid = ''")
@@ -629,8 +684,8 @@ func StripToolCalls(msg map[string]any) map[string]any {
 	if msg == nil {
 		return msg
 	}
-	calls, _ := msg["tool_calls"].([]map[string]any)
-	items, _ := msg["output_items"].([]map[string]any)
+	calls := toCallList(msg["tool_calls"])
+	items := toItemList(msg["output_items"])
 	hasOrphan := false
 	for _, it := range items {
 		if isFunctionCallItem(it) {
@@ -700,7 +755,8 @@ func SanitizeToolPairs(msgs []map[string]any) []map[string]any {
 	for _, m := range msgs {
 		role, _ := m["role"].(string)
 		if role == "tool" {
-			if paired[m["tool_call_id"].(string)] {
+			cid, _ := m["tool_call_id"].(string)
+			if paired[cid] {
 				out = append(out, m)
 			}
 			continue
@@ -748,19 +804,25 @@ func SanitizeToolPairs(msgs []map[string]any) []map[string]any {
 	return out
 }
 
-func toCallList(v any) []map[string]any {
-	if list, ok := v.([]map[string]any); ok {
+func toMapList(v any) []map[string]any {
+	switch list := v.(type) {
+	case []map[string]any:
 		return list
+	case []any:
+		out := make([]map[string]any, 0, len(list))
+		for _, raw := range list {
+			if m, ok := raw.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
 	}
 	return nil
 }
 
-func toItemList(v any) []map[string]any {
-	if list, ok := v.([]map[string]any); ok {
-		return list
-	}
-	return nil
-}
+func toCallList(v any) []map[string]any { return toMapList(v) }
+
+func toItemList(v any) []map[string]any { return toMapList(v) }
 
 // ---------- 在线同步（SQLite → MySQL，幂等） ----------
 

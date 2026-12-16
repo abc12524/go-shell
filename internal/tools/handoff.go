@@ -147,7 +147,7 @@ func compressContextWithSink(sink events.Sink, content, path, sessionID string) 
 	if strings.TrimSpace(path) != "" {
 		resolved = resolveHandoffPath(path)
 		st, err := os.Stat(resolved)
-		if err != nil || st.IsDir() {
+		if err != nil || !st.Mode().IsRegular() {
 			return envelope.Error(fmt.Sprintf("文件不存在或不是普通文件：%s", resolved), "not_found")
 		}
 		data, err := os.ReadFile(resolved)

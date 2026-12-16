@@ -188,3 +188,51 @@ func TestReasoningItemFeedDedup(t *testing.T) {
 	}
 	var _ events.Sink = sink
 }
+
+func TestToResponsesInputHandlesOutputItemsAndToolCallsAny(t *testing.T) {
+	messages := []map[string]any{
+		{
+			"role": "assistant", "content": "",
+			"output_items": []any{
+				map[string]any{"type": "message", "role": "assistant", "content": "hi"},
+			},
+		},
+		{
+			"role": "assistant", "content": "call",
+			"tool_calls": []any{
+				map[string]any{
+					"id": "c1", "type": "function",
+					"function": map[string]any{"name": "f", "arguments": "{}"},
+				},
+			},
+		},
+	}
+	items := toResponsesInput(messages)
+	if len(items) != 3 {
+		t.Fatalf("items=%d，期望 3：%#v", len(items), items)
+	}
+	if items[0]["type"] != "message" || items[0]["role"] != "assistant" {
+		t.Fatalf("output_items 应原样透传：%#v", items[0])
+	}
+	if items[1]["type"] != "message" || items[2]["type"] != "function_call" {
+		t.Fatalf("tool_calls fallback 不符：%#v", items)
+	}
+	if items[2]["name"] != "f" || items[2]["call_id"] != "c1" {
+		t.Fatalf("function_call 字段不符：%#v", items[2])
+	}
+}
+
+func TestNormalizeChatUsageNullCacheFields(t *testing.T) {
+	u := normalizeChatUsage(map[string]any{
+		"prompt_tokens":            float64(100),
+		"completion_tokens":        float64(20),
+		"prompt_cache_hit_tokens":  nil,
+		"prompt_cache_miss_tokens": nil,
+		"prompt_tokens_details": map[string]any{
+			"cached_tokens": float64(30),
+		},
+	})
+	if u == nil || u.PromptCacheHitTokens != 30 || u.PromptCacheMissTokens != 70 {
+		t.Fatalf("null 缓存字段应回退 prompt_tokens_details：%+v", u)
+	}
+}

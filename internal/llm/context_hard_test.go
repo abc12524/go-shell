@@ -247,3 +247,32 @@ func TestMaybeAutoCompressHardHintThenLocal(t *testing.T) {
 	}
 	var _ events.Sink = sink
 }
+
+func TestCompressMessagesDoesNotAppendHistoryToNewHistory(t *testing.T) {
+	withContextConfig(t)
+	sink := &recordingSink{}
+	var newHistory []map[string]any
+	messages := []map[string]any{
+		{"role": "system", "content": "sys"},
+		{"role": "user", "content": "hi"},
+		{"role": "assistant", "content": "yo"},
+	}
+	keep := 1
+	msgs := rebuildMessages(messages, "summary body", RebuildOptions{KeepRecent: &keep, Reason: "manual"})
+	if len(msgs) == 0 {
+		t.Fatal("rebuild 结果为空")
+	}
+	out := compressMessages(sink, messages, "summary body", "manual",
+		&ContextSnapshot{Used: 500_000, Limit: 1_000_000, Percent: 0.50},
+		"", "", &newHistory, "manual", false)
+	if len(newHistory) != 0 {
+		t.Fatalf("压缩摘要不应写入 newHistory：%#v", newHistory)
+	}
+	if len(out) < 2 || out[1]["role"] != db.InsertUserRole {
+		t.Fatalf("压缩后第二条应为 insert_user 摘要：%#v", out)
+	}
+	content, _ := out[1]["content"].(string)
+	if !strings.HasPrefix(content, "<history>\n") || !strings.Contains(content, "summary body") {
+		t.Fatalf("摘要消息格式不符：%q", content)
+	}
+}

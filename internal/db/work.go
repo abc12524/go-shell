@@ -41,10 +41,13 @@ type WorkStateError struct {
 func (e *WorkStateError) Error() string { return e.Message }
 
 func newWorkStateError(message, code string, extra map[string]any) *WorkStateError {
-	if extra == nil {
-		extra = map[string]any{}
+	cleaned := map[string]any{}
+	for k, v := range extra {
+		if v != nil {
+			cleaned[k] = v
+		}
 	}
-	return &WorkStateError{Message: message, Code: code, Extra: extra}
+	return &WorkStateError{Message: message, Code: code, Extra: cleaned}
 }
 
 // VersionConflict 版本冲突错误（code=version_conflict，带 current_version）。
@@ -303,19 +306,15 @@ func GetThreadIDForSession(sessionID string, create bool) string {
 	return tid
 }
 
-// SetSessionPinnedSummary 更新会话固定的摘要版本（version<=0 视为清空）。
+// SetSessionPinnedSummary 更新会话固定的摘要版本。
 func SetSessionPinnedSummary(sessionID string, version int) {
 	if sessionID == "" {
 		return
 	}
 	_ = withSQLiteTx(func(tx *sql.Tx) error {
-		var v any
-		if version > 0 {
-			v = version
-		}
 		_, err := tx.Exec(
 			"UPDATE session_work SET pinned_summary_version=?, pinned_at=CURRENT_TIMESTAMP, "+
-				"rev=rev+1, synced=0 WHERE session_id=?", v, sessionID)
+				"rev=rev+1, synced=0 WHERE session_id=?", version, sessionID)
 		return err
 	})
 	go SyncPending(nil)
@@ -1458,11 +1457,11 @@ func migrateLegacyHandoffs(conn *sql.DB) error {
 				continue
 			}
 		}
+		importedAny = true
 		text := stripHistoryTags(row.Content.String)
 		if text == "" {
 			continue
 		}
-		importedAny = true
 		sourceSession := row.SessionID
 		var threadID string
 		err := tx.QueryRow("SELECT thread_id FROM session_work WHERE session_id=?", sourceSession).Scan(&threadID)

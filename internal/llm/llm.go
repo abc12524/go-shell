@@ -71,7 +71,7 @@ func toResponsesInput(messages []map[string]any) []map[string]any {
 		case "system", "user":
 			items = append(items, map[string]any{"type": "message", "role": role, "content": stringOf(m["content"])})
 		case "assistant":
-			if outputItems, ok := m["output_items"].([]map[string]any); ok && len(outputItems) > 0 {
+			if outputItems := mapList(m["output_items"]); len(outputItems) > 0 {
 				for _, oi := range outputItems {
 					items = append(items, oi)
 				}
@@ -171,11 +171,24 @@ func toChatTools(tools []map[string]any) []map[string]any {
 	return out
 }
 
-func toolCallList(v any) []map[string]any {
-	if list, ok := v.([]map[string]any); ok {
+func mapList(v any) []map[string]any {
+	switch list := v.(type) {
+	case []map[string]any:
 		return list
+	case []any:
+		out := make([]map[string]any, 0, len(list))
+		for _, raw := range list {
+			if m, ok := raw.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
 	}
 	return nil
+}
+
+func toolCallList(v any) []map[string]any {
+	return mapList(v)
 }
 
 func stringOf(v any) string {
@@ -397,11 +410,11 @@ func normalizeChatUsage(usage map[string]any) *Usage {
 	var hit, miss int64
 	hasHit := false
 	hasMiss := false
-	if v, ok := usage["prompt_cache_hit_tokens"]; ok {
+	if v, ok := usage["prompt_cache_hit_tokens"]; ok && v != nil {
 		hit = intOf(v)
 		hasHit = true
 	}
-	if v, ok := usage["prompt_cache_miss_tokens"]; ok {
+	if v, ok := usage["prompt_cache_miss_tokens"]; ok && v != nil {
 		miss = intOf(v)
 		hasMiss = true
 	}
@@ -1021,16 +1034,6 @@ func compressMessages(sink events.Sink, messages []map[string]any, summaryText, 
 		messages, _ = attachTodoBlock(messages, sessionID, ovSessionID, todoMsg)
 	}
 	afterSnap := snapshotForContext(messages, nil, nil)
-	if newHistory != nil {
-		for _, m := range messages {
-			if role, _ := m["role"].(string); role == db.InsertUserRole {
-				if strings.HasPrefix(contentText(m), "<history>") {
-					*newHistory = append(*newHistory, m)
-					break
-				}
-			}
-		}
-	}
 	_ = uidVal
 
 	if reason == "manual" {
@@ -1171,10 +1174,27 @@ func findCompressHandoff(toolResults []map[string]any, sessionID string) string 
 	return stripHandoffTags(text)
 }
 
+func injectBackground(sink events.Sink, messages []map[string]any, sessionID, ovSessionID string,
+	newHistory *[]map[string]any) []map[string]any {
+	bg := notify.Take(sessionID)
+	if bg == "" {
+		return messages
+	}
+	msg := map[string]any{"role": db.InsertUserRole, "content": bg}
+	messages = append(messages, msg)
+	if newHistory != nil {
+		*newHistory = append(*newHistory, msg)
+	}
+	persist(sessionID, ovSessionID, []map[string]any{msg})
+	events.Warning(sink, "已注入后台任务状态更新", "background_task")
+	return messages
+}
+
 // ChatCompletionWithTools 工具调用循环（协议无关）
 func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sink events.Sink, sessionID, ovSessionID string) (
 	content, reasoning string, total *Usage, assistantMsg map[string]any, allToolResults, newHistoryMsgs []map[string]any, err error,
 ) {
+	messages = injectBackground(sink, messages, sessionID, ovSessionID, nil)
 	hardState := &hardState{}
 	var earlyHistory []map[string]any
 	messages, _ = attachTodoBlock(messages, sessionID, ovSessionID, nil)
@@ -1235,7 +1255,7 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 		if turn := interject.FromContext(ctx); turn != nil {
 			if pending := turn.Drain(); len(pending) > 0 {
 				for _, it := range pending {
-					imsg := map[string]any{"role": "user", "content": interject.Wrap(it.Text)}
+					imsg := map[string]any{"role": db.InsertUserRole, "content": interject.Wrap(it.Text)}
 					messages = append(messages, imsg)
 					newHistoryMsgs = append(newHistoryMsgs, imsg)
 					persist(sessionID, ovSessionID, []map[string]any{imsg})
@@ -1247,13 +1267,7 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 		}
 
 		// ---- 后台事件：轮中完成的任务状态更新 ----
-		if bg := notify.Take(sessionID); bg != "" {
-			bgMsg := map[string]any{"role": db.InsertUserRole, "content": bg}
-			messages = append(messages, bgMsg)
-			newHistoryMsgs = append(newHistoryMsgs, bgMsg)
-			persist(sessionID, ovSessionID, []map[string]any{bgMsg})
-			events.Warning(sink, "已注入后台任务状态更新", "background_task")
-		}
+		messages = injectBackground(sink, messages, sessionID, ovSessionID, &newHistoryMsgs)
 
 		// ---- 模型主动 compress_context：当前轮内立即生效 ----
 		manualSummary := findCompressHandoff(toolResults, sessionID)

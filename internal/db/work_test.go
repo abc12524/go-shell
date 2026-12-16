@@ -1,6 +1,7 @@
 package db
 
 import (
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -326,5 +327,89 @@ func TestLegacyHandoffMigrationIdempotent(t *testing.T) {
 	}
 	if pendingApplied != 0 {
 		t.Fatalf("已生效旧历史不应产生待生效交接：%d", pendingApplied)
+	}
+}
+
+func TestLegacySchemaAutoAddsColumns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy_schema.db")
+	raw, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = raw.Exec(`
+CREATE TABLE chat_sessions (
+    id TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NULL,
+    tool_calls_json TEXT NULL,
+    tool_call_id TEXT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE handoff_applied (
+    uid TEXT PRIMARY KEY,
+    applied_session TEXT NOT NULL DEFAULT '',
+    applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO chat_sessions (id) VALUES ('old1');
+INSERT INTO chat_messages (session_id, role, content) VALUES
+    ('old1', 'insert_user', '<history>
+旧交接文档
+</history>');
+`)
+	if err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	raw.Close()
+
+	oldPath, oldOnline := config.SQLitePath, config.DBOnline
+	config.SQLitePath = path
+	config.DBOnline = false
+	mu.Lock()
+	if sqliteDB != nil {
+		_ = sqliteDB.Close()
+		sqliteDB = nil
+	}
+	ready = false
+	syncEnabled = false
+	mu.Unlock()
+	t.Cleanup(func() {
+		mu.Lock()
+		if sqliteDB != nil {
+			_ = sqliteDB.Close()
+			sqliteDB = nil
+		}
+		ready = false
+		syncEnabled = false
+		mu.Unlock()
+		config.SQLitePath = oldPath
+		config.DBOnline = oldOnline
+	})
+	if err := ResolveBackend(nil); err != nil {
+		t.Fatalf("旧库初始化失败：%v", err)
+	}
+	var reasoning, outputItems, uidVal sql.NullString
+	var msgSynced, sessSynced int
+	if err := sqliteDB.QueryRow(
+		"SELECT reasoning_content, output_items_json, uid, synced FROM chat_messages LIMIT 1").
+		Scan(&reasoning, &outputItems, &uidVal, &msgSynced); err != nil {
+		t.Fatalf("旧表缺少补齐列：%v", err)
+	}
+	if uidVal.String != "legacy-1" {
+		t.Fatalf("旧消息补 uid 不符：%q", uidVal.String)
+	}
+	if err := sqliteDB.QueryRow("SELECT synced FROM chat_sessions LIMIT 1").Scan(&sessSynced); err != nil {
+		t.Fatalf("chat_sessions 缺少 synced 列：%v", err)
+	}
+	h, ok := PendingHandoff()
+	if !ok || h.Content != "旧交接文档" || h.Reason != SourceLegacyImport {
+		t.Fatalf("旧表结构迁移后应导入待生效交接：%#v ok=%v", h, ok)
 	}
 }
