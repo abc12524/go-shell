@@ -36,12 +36,17 @@ func sseEvent(eventType string, fields map[string]any) string {
 	return "data: " + string(b) + "\n\n"
 }
 
-// parseRequest 解析请求体为 Options
-func parseRequest(r *http.Request) (*chat.Options, error) {
+// decodeBody 读取 JSON 请求体
+func decodeBody(r *http.Request) (map[string]any, error) {
 	var data map[string]any
 	if err := json.NewDecoder(r.Body).Decode(&data); err != nil || data == nil {
 		return nil, fmt.Errorf("请提供 question 参数")
 	}
+	return data, nil
+}
+
+// parseRequestData 从已解析的请求体构造 Options
+func parseRequestData(data map[string]any) (*chat.Options, error) {
 	opts := &chat.Options{}
 	if v, ok := data["new"].(bool); ok {
 		opts.New = v
@@ -97,6 +102,23 @@ func parseRequest(r *http.Request) (*chat.Options, error) {
 		chat.ApplyRequestEnv("", openid)
 	}
 	return opts, nil
+}
+
+// parseRequest 解析请求体为 Options
+func parseRequest(r *http.Request) (*chat.Options, error) {
+	data, err := decodeBody(r)
+	if err != nil {
+		return nil, err
+	}
+	return parseRequestData(data)
+}
+
+// bodyString 取请求体里的字符串字段（去空白；非字符串视为空）
+func bodyString(v any) string {
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
 }
 
 // sanitizeRequestArgs 校验 HTTP 请求透传的 CLI 参数白名单。
@@ -161,9 +183,27 @@ func runAction(opts *chat.Options) (string, bool) {
 	return "", false
 }
 
-// handlerChat POST /chat：同步对话（引擎在本进程内执行）
+// writeQueueFull 任务队列已满（并发 worker 都在忙且排队达到上限）
+func writeQueueFull(w http.ResponseWriter) {
+	writeJSON(w, 429, map[string]any{
+		"status": "error", "error": "任务队列已满，请稍后重试", "code": "task_queue_full",
+	})
+}
+
+func writeTaskNotFound(w http.ResponseWriter) {
+	writeJSON(w, 404, map[string]any{
+		"status": "error", "error": "任务不存在", "code": "not_found",
+	})
+}
+
+// handlerChat POST /chat：同步对话（复用 TaskManager 提交任务并等待终态）
 func handlerChat(w http.ResponseWriter, r *http.Request) {
-	opts, err := parseRequest(r)
+	data, err := decodeBody(r)
+	if err != nil {
+		badRequest(w, err.Error())
+		return
+	}
+	opts, err := parseRequestData(data)
 	if err != nil {
 		badRequest(w, err.Error())
 		return
@@ -202,47 +242,65 @@ func handlerChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sink := events.NewChannel(256)
-	done := make(chan error, 1)
-	var reply string
-	go func() {
-		var err error
-		reply, err = chat.RunTurn(r.Context(), opts, sink)
-		sink.Close()
-		done <- err
-	}()
-
-	// 聚合事件为纯文本（content/reasoning/log）
-	var parts []string
-	for evt := range sink.C {
-		switch evt["t"] {
-		case "content":
-			if c, ok := evt["content"].(string); ok {
-				parts = append(parts, c)
-			}
-		case "reasoning":
-			if c, ok := evt["content"].(string); ok {
-				parts = append(parts, c)
-			}
-		case "log":
-			if c, ok := evt["text"].(string); ok {
-				parts = append(parts, c)
-			}
-		}
-	}
-	if err := <-done; err != nil {
-		writeJSON(w, 500, map[string]any{"status": "error", "error": err.Error(), "code": "internal"})
+	task, err := taskManager.submit(data, opts, opts.Question, true)
+	if err != nil {
+		writeQueueFull(w)
 		return
 	}
+	if !task.waitTerminal(chatSyncTimeout()) {
+		taskManager.cancel(task.id)
+		writeJSON(w, 504, map[string]any{
+			"status": "error", "error": "请求超时", "code": "timeout",
+		})
+		return
+	}
+	status, reply, errText, taskID := task.chatResult()
+	var taskErr any
+	if (status == statusError || status == statusCancelled) && errText != "" {
+		taskErr = errText
+	}
 	writeJSON(w, 200, map[string]any{"status": "ok", "result": map[string]any{
-		"question": opts.Question, "reply": strings.Join(parts, ""), "error": nil,
+		"question": opts.Question, "reply": reply, "error": taskErr, "task_id": taskID,
 	}})
-	_ = reply
 }
 
-// handlerStream POST /chat/stream：SSE 流式对话
+// handlerStream POST/GET /chat/stream：SSE 流式对话（支持 task_id 续传）
 func handlerStream(w http.ResponseWriter, r *http.Request) {
-	opts, err := parseRequest(r)
+	if r.Method == http.MethodGet {
+		taskID := strings.TrimSpace(r.URL.Query().Get("task_id"))
+		if taskID == "" {
+			badRequest(w, "缺少 task_id")
+			return
+		}
+		task := taskManager.getTask(taskID, false)
+		if task == nil {
+			writeTaskNotFound(w)
+			return
+		}
+		taskManager.serveSSE(w, r, task, parseLastEventID(r, nil))
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"status": "error", "error": "只支持 GET/POST", "code": "method_not_allowed"})
+		return
+	}
+
+	data, err := decodeBody(r)
+	if err != nil {
+		badRequest(w, err.Error())
+		return
+	}
+	if resumeID := bodyString(data["task_id"]); resumeID != "" {
+		task := taskManager.getTask(resumeID, false)
+		if task == nil {
+			writeTaskNotFound(w)
+			return
+		}
+		taskManager.serveSSE(w, r, task, parseLastEventID(r, data))
+		return
+	}
+
+	opts, err := parseRequestData(data)
 	if err != nil {
 		badRequest(w, err.Error())
 		return
@@ -252,21 +310,21 @@ func handlerStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeJSON(w, 500, map[string]any{"status": "error", "error": "streaming unsupported", "code": "internal"})
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.Header().Set("Connection", "keep-alive")
-
-	fmt.Fprint(w, sseEvent("start", nil))
-	flusher.Flush()
-
 	// 非对话动作：一次性输出文本为 log 事件后 done
 	if opts.Question == "" && (opts.ShowSkills || opts.HubAction != "" || opts.ListSessions || opts.New) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			writeJSON(w, 500, map[string]any{"status": "error", "error": "streaming unsupported", "code": "internal"})
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.Header().Set("Connection", "keep-alive")
+
+		fmt.Fprint(w, sseEvent("start", nil))
+		flusher.Flush()
+
 		text, ok := runAction(opts)
 		if opts.New && opts.HubAction == "" && !opts.ShowSkills && !opts.ListSessions {
 			// 只开新会话不对话（远程客户端 -h 别名 -n 走这里）
@@ -293,47 +351,67 @@ func handlerStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sink := events.NewChannel(256)
-	done := make(chan error, 1)
-	go func() {
-		_, err := chat.RunTurn(r.Context(), opts, sink)
-		sink.Close()
-		done <- err
-	}()
+	task, err := taskManager.submit(data, opts, opts.Question, false)
+	if err != nil {
+		writeQueueFull(w)
+		return
+	}
+	taskManager.serveSSE(w, r, task, 0)
+}
 
-	heartbeat := time.NewTicker(15 * time.Second)
-	defer heartbeat.Stop()
-	runErr := error(nil)
-streamLoop:
-	for {
-		select {
-		case evt, open := <-sink.C:
-			if !open {
-				break streamLoop
-			}
-			kind, _ := evt["t"].(string)
-			fields := map[string]any{}
-			for k, v := range evt {
-				if k != "t" {
-					fields[k] = v
-				}
-			}
-			fmt.Fprint(w, sseEvent(kind, fields))
-			flusher.Flush()
-		case <-heartbeat.C:
-			fmt.Fprint(w, ": heartbeat\n\n")
-			flusher.Flush()
-		case <-r.Context().Done():
-			break streamLoop // 客户端断开：引擎 ctx 同步取消，终止 LLM 请求
+// registerTaskRoutes 注册异步任务相关路由（/tasks、/tasks/{id}、/tasks/{id}/cancel）
+func registerTaskRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/tasks", withAccess(handlerTasksList))
+	mux.HandleFunc("/tasks/", withAccess(handlerTaskRoute))
+}
+
+// handlerTasksList GET /tasks：按提交顺序返回任务信息列表
+func handlerTasksList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]any{"status": "error", "error": "只支持 GET", "code": "method_not_allowed"})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"status": "ok", "tasks": taskManager.listTasks()})
+}
+
+// handlerTaskRoute 处理 /tasks/{id}（GET）与 /tasks/{id}/cancel（POST）
+func handlerTaskRoute(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/tasks/")
+	if rest == "" {
+		writeTaskNotFound(w)
+		return
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) == 1 {
+		if r.Method != http.MethodGet {
+			writeJSON(w, 405, map[string]any{"status": "error", "error": "只支持 GET", "code": "method_not_allowed"})
+			return
 		}
+		task := taskManager.getTask(parts[0], true)
+		if task == nil {
+			writeTaskNotFound(w)
+			return
+		}
+		writeJSON(w, 200, task.info())
+		return
 	}
-	runErr = <-done
-	if runErr != nil {
-		fmt.Fprint(w, sseEvent("error", map[string]any{"error": runErr.Error(), "code": "process_error"}))
-	} else {
-		fmt.Fprint(w, sseEvent("done", nil))
+	if len(parts) == 2 && parts[1] == "cancel" {
+		if r.Method != http.MethodPost {
+			writeJSON(w, 405, map[string]any{"status": "error", "error": "只支持 POST", "code": "method_not_allowed"})
+			return
+		}
+		task := taskManager.cancel(parts[0])
+		if task == nil {
+			writeTaskNotFound(w)
+			return
+		}
+		info := task.info()
+		cancelRequested, status := task.cancelState()
+		info["cancelled"] = cancelRequested || status == statusCancelled
+		writeJSON(w, 200, info)
+		return
 	}
-	flusher.Flush()
+	writeTaskNotFound(w)
 }
 
 // requestKey 取客户端带来的访问验证码：只认 Authorization: Bearer <code>。
@@ -391,10 +469,12 @@ func handlerInterject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		ID     string  `json:"id"`
-		Text   string  `json:"text"`
-		TurnID string  `json:"turn_id"`
-		Wait   float64 `json:"wait"`
+		ID      string  `json:"id"`
+		Text    string  `json:"text"`
+		TurnID  string  `json:"turn_id"`
+		TaskID  string  `json:"task_id"`
+		Session string  `json:"session"`
+		Wait    float64 `json:"wait"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		badRequest(w, "请求体需为 JSON：{\"text\":\"...\"}")
@@ -405,7 +485,7 @@ func handlerInterject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	item, turnID := interject.PushTo(body.TurnID, body.ID, body.Text)
+	item, turnID := interject.PushToTarget(body.TurnID, body.Session, body.TaskID, body.ID, body.Text)
 	if item == nil {
 		writeJSON(w, 409, map[string]any{
 			"status": "idle", "code": "no_active_turn",
@@ -425,11 +505,18 @@ func handlerInterject(w http.ResponseWriter, r *http.Request) {
 }
 
 // handlerInterjectStatus GET /interject/status：客户端用它决定要不要走插话这条路
-func handlerInterjectStatus(w http.ResponseWriter, _ *http.Request) {
+func handlerInterjectStatus(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	turnID, taskID, session := "", "", ""
+	if turn := interject.Pick(q.Get("turn_id"), q.Get("session"), q.Get("task_id")); turn != nil {
+		turnID, taskID, session = turn.Info()
+	}
 	writeJSON(w, 200, map[string]any{
 		"access_required": config.AccessKeyEnabled(),
 		"grace":           config.InterjectGrace,
-		"turn_id":         interject.Active(),
+		"turn_id":         turnID,
+		"task_id":         taskID,
+		"session":         session,
 	})
 }
 func handlerHealth(w http.ResponseWriter, _ *http.Request) {
@@ -439,12 +526,14 @@ func handlerHealth(w http.ResponseWriter, _ *http.Request) {
 // Run 启动 HTTP 服务
 func Run() error {
 	tools.SetAPIMode(true)
+	taskManager = newTaskManagerFromConfig()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", handlerHealth)
 	mux.HandleFunc("/chat", withAccess(handlerChat))
 	mux.HandleFunc("/chat/stream", withAccess(handlerStream))
 	mux.HandleFunc("/interject", withAccess(handlerInterject))
 	mux.HandleFunc("/interject/status", withAccess(handlerInterjectStatus))
+	registerTaskRoutes(mux)
 
 	if err := chat.EnsureDB(events.NewTerminal()); err != nil {
 		return fmt.Errorf("数据库初始化失败：%v", err)

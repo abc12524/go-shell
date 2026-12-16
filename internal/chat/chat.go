@@ -368,6 +368,9 @@ func RunTurn(ctx context.Context, opts *Options, sink events.Sink) (string, erro
 	// 登记本轮：/interject 的插话目标。defer 保证任何返回路径都会注销，
 	// 否则残留的 turn 会让插话被投进一个已经没人消费的队列（客户端一直等到超时）。
 	turn := interject.Begin("")
+	if taskID := interject.TaskIDFromContext(ctx); taskID != "" {
+		turn.SetTaskID(taskID)
+	}
 	ctx = interject.WithTurn(ctx, turn)
 	defer func() {
 		if dropped := turn.End(); dropped > 0 {

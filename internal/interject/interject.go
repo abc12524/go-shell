@@ -80,6 +80,7 @@ func (it *Item) Wait(ctx context.Context, d time.Duration) string {
 // Turn 一次正在跑的轮次，即插话目标。
 type Turn struct {
 	ID        string
+	TaskID    string
 	SessionID string
 
 	mu    sync.Mutex
@@ -112,6 +113,32 @@ func (t *Turn) SetSession(sessionID string) {
 	t.mu.Unlock()
 }
 
+// SetTaskID 回填这一轮所属的 HTTP 任务 id（服务端任务队列用 /interject 的 task_id 定位）。
+func (t *Turn) SetTaskID(taskID string) {
+	t.mu.Lock()
+	t.TaskID = taskID
+	t.mu.Unlock()
+}
+
+// Info 返回轮次标识（turn_id / task_id / session），供 /interject/status 展示。
+func (t *Turn) Info() (turnID, taskID, sessionID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.ID, t.TaskID, t.SessionID
+}
+
+func (t *Turn) taskID() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.TaskID
+}
+
+func (t *Turn) sessionID() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.SessionID
+}
+
 // End 注销轮次；没赶上落地的插话以 expired 收尾，返回条数（调用方据此提示）。
 func (t *Turn) End() int {
 	regMu.Lock()
@@ -136,6 +163,39 @@ func (t *Turn) End() int {
 	return len(pending)
 }
 
+// Pick 按 turn_id / task_id / session 选目标轮次；都没给就用最近开始的那一轮。
+// 优先级与 Python _pick_turn 一致：turn_id > task_id > session > 最近一轮；
+// 显式指定了某个条件但没命中时返回 nil（不回落），由调用方回 idle。
+func Pick(turnID, session, taskID string) *Turn {
+	regMu.Lock()
+	defer regMu.Unlock()
+	if turnID != "" {
+		return turns[turnID]
+	}
+	if taskID != "" {
+		for i := len(order) - 1; i >= 0; i-- {
+			t := turns[order[i]]
+			if t != nil && t.taskID() == taskID {
+				return t
+			}
+		}
+		return nil
+	}
+	if session != "" {
+		for i := len(order) - 1; i >= 0; i-- {
+			t := turns[order[i]]
+			if t != nil && t.sessionID() == session {
+				return t
+			}
+		}
+		return nil
+	}
+	if n := len(order); n > 0 {
+		return turns[order[n-1]]
+	}
+	return nil
+}
+
 // Push 把一条插话投给当前的插话目标，返回 (item, turnID)。
 // 没有活跃轮次（或目标已结束）时返回 (nil, "")，由调用方回 idle。
 func Push(id, text string) (*Item, string) {
@@ -143,26 +203,33 @@ func Push(id, text string) (*Item, string) {
 }
 
 // PushTo 投给指定轮次；turnID 为空时用当前插话目标（最近开始的那一轮）。
+// 兼容旧行为：指定轮次不存在时退回当前目标。
 func PushTo(turnID, id, text string) (*Item, string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil, ""
 	}
-
-	regMu.Lock()
-	target := turnID
-	if _, ok := turns[target]; !ok {
-		target = ""
-		if n := len(order); n > 0 {
-			target = order[n-1]
-		}
+	t := Pick(turnID, "", "")
+	if t == nil && turnID != "" {
+		t = Pick("", "", "")
 	}
-	t := turns[target]
-	regMu.Unlock()
+	return pushItem(t, id, text)
+}
+
+// PushToTarget 按 turn_id / task_id / session 定位（优先级同 Pick）并投递插话。
+func PushToTarget(turnID, session, taskID, id, text string) (*Item, string) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil, ""
+	}
+	t := Pick(turnID, session, taskID)
+	return pushItem(t, id, text)
+}
+
+func pushItem(t *Turn, id, text string) (*Item, string) {
 	if t == nil {
 		return nil, ""
 	}
-
 	if strings.TrimSpace(id) == "" {
 		id = fmt.Sprintf("inj%d", atomic.AddUint64(&itemSeq, 1))
 	}
@@ -229,4 +296,25 @@ func FromContext(ctx context.Context) *Turn {
 	}
 	t, _ := ctx.Value(turnKey{}).(*Turn)
 	return t
+}
+
+// ---------- context 携带当前 HTTP 任务 id：RunTurn 注册轮次时回填到 Turn.TaskID ----------
+
+type taskKey struct{}
+
+// WithTaskID 把任务 id 挂进 ctx（服务端任务队列在调 RunTurn 前设置）。
+func WithTaskID(ctx context.Context, taskID string) context.Context {
+	if taskID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, taskKey{}, taskID)
+}
+
+// TaskIDFromContext 取 ctx 里的任务 id（CLI 或测试里可能为空）。
+func TaskIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(taskKey{}).(string)
+	return v
 }

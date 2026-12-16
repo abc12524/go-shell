@@ -157,6 +157,21 @@ var (
 	// 自签证书可直接填 PEM 文件路径。留空仍是 HTTP。
 	ServerTLSCert string
 	ServerTLSKey  string
+	// SSEHeartbeatInterval：SSE 无新事件时发 ": heartbeat" 保活注释的间隔（秒，默认 15，最小 1）。
+	SSEHeartbeatInterval float64
+	// ChatSyncTimeout：POST /chat 同步等待任务终态的上限（秒，默认 120，最小 1），超时取消任务并 504。
+	ChatSyncTimeout float64
+	// TaskMaxWorkers / TaskMaxQueue：异步任务队列的 worker 数（默认 2）与排队上限（默认 16），队列满返回 429。
+	TaskMaxWorkers int
+	TaskMaxQueue   int
+	// TaskEventBuffer：单任务事件 ring buffer 条数（默认 2000，最小 10），SSE 续传依据。
+	TaskEventBuffer int
+	// TaskTTLSeconds：任务完成后保留 buffer 的秒数（默认 1800，最小 1）。
+	TaskTTLSeconds float64
+	// TaskMaxRetained：最多保留的任务数（默认 100，最小 1），超出优先淘汰最老的已结束任务。
+	TaskMaxRetained int
+	// TaskContinueOnDisconnect：SSE 客户端断开后是否继续执行任务（默认 true）。
+	TaskContinueOnDisconnect bool
 
 	// ===== 远程客户端（go-shell -h <别名>）=====
 	// RemoteHosts 别名 → 目标（REMOTE_HOSTS 解析结果）
@@ -506,7 +521,7 @@ func boolean(m map[string]string, key string, def bool) bool {
 	if v == "" {
 		return def
 	}
-	return v == "1" || v == "true" || v == "yes"
+	return v == "1" || v == "true" || v == "yes" || v == "on"
 }
 
 func integer(m map[string]string, key string, def int) int {
@@ -780,6 +795,37 @@ func Load() {
 	ServerPort = integer(envMap, "SERVER_PORT", 8000)
 	ServerTLSCert = strings.TrimSpace(str(envMap, "SERVER_TLS_CERT", ""))
 	ServerTLSKey = strings.TrimSpace(str(envMap, "SERVER_TLS_KEY", ""))
+
+	// SSE / 同步接口 / 异步任务队列（对齐 shell-tool server/api.py 的配置常量）
+	SSEHeartbeatInterval = float(envMap, "SSE_HEARTBEAT_INTERVAL", 15)
+	if SSEHeartbeatInterval < 1 {
+		SSEHeartbeatInterval = 1
+	}
+	ChatSyncTimeout = float(envMap, "CHAT_SYNC_TIMEOUT", 120)
+	if ChatSyncTimeout < 1 {
+		ChatSyncTimeout = 1
+	}
+	TaskMaxWorkers = integer(envMap, "TASK_MAX_WORKERS", 2)
+	if TaskMaxWorkers < 1 {
+		TaskMaxWorkers = 1
+	}
+	TaskMaxQueue = integer(envMap, "TASK_MAX_QUEUE", 16)
+	if TaskMaxQueue < 1 {
+		TaskMaxQueue = 1
+	}
+	TaskEventBuffer = integer(envMap, "TASK_EVENT_BUFFER", 2000)
+	if TaskEventBuffer < 10 {
+		TaskEventBuffer = 10
+	}
+	TaskTTLSeconds = float(envMap, "TASK_TTL_SECONDS", 1800)
+	if TaskTTLSeconds < 1 {
+		TaskTTLSeconds = 1
+	}
+	TaskMaxRetained = integer(envMap, "TASK_MAX_RETAINED", 100)
+	if TaskMaxRetained < 1 {
+		TaskMaxRetained = 1
+	}
+	TaskContinueOnDisconnect = boolean(envMap, "TASK_CONTINUE_ON_DISCONNECT", true)
 
 	// 远程客户端：别名表 + 默认目标
 	RemoteHosts = parseRemoteHosts(str(envMap, "REMOTE_HOSTS", ""))
