@@ -15,9 +15,9 @@ import (
 	"go-shell/internal/config"
 	"go-shell/internal/db"
 	"go-shell/internal/events"
-	"go-shell/internal/notify"
 	"go-shell/internal/interject"
 	"go-shell/internal/llm"
+	"go-shell/internal/notify"
 	"go-shell/internal/recall"
 	"go-shell/internal/tools"
 )
@@ -180,23 +180,43 @@ func newSessionID() string {
 	return id
 }
 
-// ResolveSession 确定会话，返回 (sessionID, isNew)
+// ResolveSession 确定会话，返回 (sessionID, isNew)。
+// 有待生效交接且未显式 -s 时强制新开会话并接走交接。
 func ResolveSession(opts *Options) (string, bool, string) {
+	var handoff *db.Handoff
+	if opts.SessionID == "" {
+		if h, ok := db.PendingHandoff(); ok {
+			handoff = &h
+		}
+	}
+	return ResolveSessionWithHandoff(opts, handoff)
+}
+
+// ResolveSessionWithHandoff 确定会话：-s 指定会话 / -n 新开 / 默认复用活跃会话；
+// handoff 非空时强制新开并接走交接（继承原线程、固定当时摘要版本）。
+func ResolveSessionWithHandoff(opts *Options, handoff *db.Handoff) (string, bool, string) {
 	if opts.SessionID != "" {
 		if !db.SessionExists(opts.SessionID) {
 			return "", false, fmt.Sprintf("会话 %s 不存在", opts.SessionID)
 		}
 		return opts.SessionID, false, ""
 	}
-	if opts.New {
+	if opts.New || handoff != nil {
 		if current := db.GetActiveSessionID(); current != "" {
 			db.CloseSession(current)
 		}
 		id := newSessionID()
-		db.CreateSession(id)
+		if handoff != nil {
+			if claimed := db.ClaimHandoff(handoff.UID, id); claimed == nil {
+				db.CreateSession(id)
+			}
+		} else {
+			db.CreateSession(id)
+		}
 		return id, true, ""
 	}
 	if id := db.GetActiveSessionID(); id != "" {
+		_, _ = db.EnsureSessionWork(id, nil, nil)
 		return id, false, ""
 	}
 	id := newSessionID()
@@ -385,25 +405,57 @@ func RunTurn(ctx context.Context, opts *Options, sink events.Sink) (string, erro
 
 	events.DB(sink, db.OnlineEnabled())
 
-	// 交接文档：上一轮模型用 compress_context 提交的压缩上下文。
-	// 存在时强制新开会话（无论用户有没有加 -n），并把 <history> 注入首轮上下文；
-	// 若用户显式 -s 指定会话，则尊重其选择，本轮不注入、文档留待下次生效。
+	// 交接记录：上一轮模型用 compress_context 提交的摘要新版本 + 待接走交接。
+	// 存在时强制新开会话（无论用户有没有加 -n），继承原线程并固定当时的摘要版本；
+	// 若用户显式 -s 指定会话，则尊重其选择，本轮不注入、交接留待下次生效。
 	handoff, hasHandoff := db.PendingHandoff()
-	if hasHandoff && opts.SessionID != "" {
-		events.Warning(sink, "检测到待生效的交接文档；本轮已用 -s 指定会话，未注入（不加 -s 的下一次对话生效）", "handoff_skipped")
-		hasHandoff = false
-	}
+	var activeHandoff *db.Handoff
 	if hasHandoff {
-		opts.New = true
+		if opts.SessionID != "" {
+			events.Warning(sink, "检测到待生效的交接摘要；本轮已用 -s 指定会话，未注入（不加 -s 的下一次对话生效）", "handoff_skipped")
+			hasHandoff = false
+		} else {
+			activeHandoff = &handoff
+		}
 	}
 
-	sessionID, isNew, errMsg := ResolveSession(opts)
+	sessionID, isNew, errMsg := ResolveSessionWithHandoff(opts, activeHandoff)
 	if errMsg != "" {
 		return "", fmt.Errorf("%s", errMsg)
 	}
 	events.Session(sink, map[bool]string{true: "new", false: "resume"}[isNew], sessionID)
+	work, _ := db.EnsureSessionWork(sessionID, nil, nil)
+	pinnedVersion := 0
+	threadID := ""
+	if work != nil {
+		if t, ok := work["thread_id"].(string); ok {
+			threadID = t
+		}
+		switch v := work["pinned_summary_version"].(type) {
+		case int:
+			pinnedVersion = v
+		case int64:
+			pinnedVersion = int(v)
+		}
+	}
+	var pinnedSummary *db.Summary
+	if threadID != "" && pinnedVersion > 0 {
+		if s, ok := db.GetSummaryVersion(threadID, pinnedVersion); ok {
+			pinnedSummary = s
+		}
+	}
 	if hasHandoff {
-		events.Handoff(sink, len([]rune(handoff.Content)))
+		chars := 0
+		if pinnedSummary != nil {
+			chars = len([]rune(pinnedSummary.Content))
+		}
+		if chars == 0 {
+			chars = handoff.Length
+			if chars == 0 {
+				chars = len([]rune(handoff.Content))
+			}
+		}
+		events.Handoff(sink, chars)
 	}
 	turn.SetSession(sessionID)
 	events.Turn(sink, turn.ID)
@@ -418,9 +470,6 @@ func RunTurn(ctx context.Context, opts *Options, sink events.Sink) (string, erro
 	db.AppendMessages(sessionID, []map[string]any{{"role": "user", "content": opts.Question}})
 
 	blocks := []string{takeSkillBlock(sessionID)}
-	if hasHandoff {
-		blocks = append([]string{handoff.Content}, blocks...)
-	}
 
 	if config.OVCapture {
 		recall.OpenVikingCapture(ovSessionID, []map[string]any{{"role": "user", "content": opts.Question}})
@@ -452,12 +501,30 @@ func RunTurn(ctx context.Context, opts *Options, sink events.Sink) (string, erro
 		events.Warning(sink, "已注入后台任务状态更新", "background_task")
 	}
 
-	if hasHandoff {
-		db.ApplyHandoff(handoff.UID, sessionID)
-	}
-
 	stored := db.LoadMessages(sessionID)
-	messages := append([]map[string]any{{"role": "system", "content": systemPrompt}}, stored...)
+	messages := []map[string]any{{"role": "system", "content": systemPrompt}}
+	// 摘要块：按会话固定版本从 summary_versions 生成独立 <history> 消息（不写回 chat_messages）。
+	// 旧库已生效的历史摘要消息仍在 stored 中时不再重复注入。
+	pinnedContent := ""
+	if pinnedSummary != nil {
+		pinnedContent = pinnedSummary.Content
+	}
+	hasStoredHistory := false
+	for _, m := range stored {
+		if content, ok := m["content"].(string); ok {
+			if strings.HasPrefix(strings.TrimLeft(content, " \t\r\n"), db.HandoffOpen) {
+				hasStoredHistory = true
+				break
+			}
+		}
+	}
+	if pinnedContent != "" && !hasStoredHistory {
+		messages = append(messages, map[string]any{
+			"role":    db.InsertUserRole,
+			"content": db.HandoffOpen + "\n" + strings.TrimSpace(pinnedContent) + "\n" + db.HandoffClose,
+		})
+	}
+	messages = append(messages, stored...)
 
 	events.Question(sink, opts.Question)
 	ctx = tools.WithSessionID(ctx, sessionID)

@@ -172,6 +172,10 @@ func consumeSSE(r io.Reader, sink events.Sink, out io.Writer) error {
 				msg = "远程返回未知错误"
 			}
 			streamErr = fmt.Errorf("%s", msg)
+		case "todo_changed", "summary_changed":
+			// 语义事件：原样交给 sink，终端不渲染，后续客户端/插件可使用
+			evt["t"] = kind
+			events.Emit(sink, evt)
 		default:
 			evt["t"] = kind
 			events.Emit(sink, evt)

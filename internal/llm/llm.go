@@ -7,6 +7,8 @@ package llm
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"go-shell/internal/config"
 	"go-shell/internal/db"
@@ -65,7 +69,7 @@ func toResponsesInput(messages []map[string]any) []map[string]any {
 		}
 		switch role {
 		case "system", "user":
-			items = append(items, map[string]any{"role": role, "content": stringOf(m["content"])})
+			items = append(items, map[string]any{"type": "message", "role": role, "content": stringOf(m["content"])})
 		case "assistant":
 			if outputItems, ok := m["output_items"].([]map[string]any); ok && len(outputItems) > 0 {
 				for _, oi := range outputItems {
@@ -73,7 +77,7 @@ func toResponsesInput(messages []map[string]any) []map[string]any {
 				}
 			} else {
 				if content := stringOf(m["content"]); content != "" {
-					items = append(items, map[string]any{"role": "assistant", "content": content})
+					items = append(items, map[string]any{"type": "message", "role": "assistant", "content": content})
 				}
 				if reasoning := stringOf(m["reasoning_content"]); reasoning != "" {
 					items = append(items, map[string]any{
@@ -191,6 +195,16 @@ func apiURL(path string) string {
 	return base + "/" + path
 }
 
+// sessionToken 会话 id 的对外令牌：发送哈希令牌，不暴露日期时间原值。
+// 同一会话稳定、不同会话不可预测；32 位小写十六进制满足网关格式要求。
+func sessionToken(sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("shell-tool:" + sessionID))
+	return hex.EncodeToString(sum[:])[:32]
+}
+
 func headers(sessionID string) (map[string]string, error) {
 	if config.APIKey == "" {
 		return nil, fmt.Errorf("DEEPSEEK_API_KEY 未设置")
@@ -202,10 +216,11 @@ func headers(sessionID string) (map[string]string, error) {
 	if config.UserAgent != "" {
 		h["User-Agent"] = config.UserAgent
 	}
-	if config.SessionHeader != "" && sessionID != "" {
-		h[http.CanonicalHeaderKey(config.SessionHeader)] = sessionID
+	token := sessionToken(sessionID)
+	if config.SessionHeader != "" && token != "" {
+		h[http.CanonicalHeaderKey(config.SessionHeader)] = token
 	}
-	// 额外请求头：任意 k=v，值里的 {session} 换当前会话；空值表示删除该头。
+	// 额外请求头：任意 k=v，值里的 {session} 换会话 id 的哈希令牌；空值表示删除该头。
 	for name, value := range config.ExtraHeaders {
 		key := http.CanonicalHeaderKey(strings.TrimSpace(name))
 		if key == "" {
@@ -215,7 +230,7 @@ func headers(sessionID string) (map[string]string, error) {
 			delete(h, key)
 			continue
 		}
-		h[key] = strings.ReplaceAll(value, "{session}", sessionID)
+		h[key] = strings.ReplaceAll(value, "{session}", token)
 	}
 	return h, nil
 }
@@ -446,6 +461,123 @@ func AddUsage(total, u *Usage) *Usage {
 
 // ---------- 流式实现 ----------
 
+func feedReasoning(result *StreamResult, sink events.Sink, text string) {
+	if text == "" {
+		return
+	}
+	result.Reasoning += text
+	events.Emit(sink, map[string]any{"t": "reasoning", "content": text})
+}
+
+// feedReasoningMerged 合并一段完整思考：已经流过的前缀只补尾巴，完全包含的文本直接跳过。
+func feedReasoningMerged(result *StreamResult, sink events.Sink, text string) {
+	if text == "" {
+		return
+	}
+	if result.Reasoning == "" {
+		feedReasoning(result, sink, text)
+		return
+	}
+	if strings.Contains(result.Reasoning, text) {
+		return
+	}
+	have := len(result.Reasoning)
+	if len(text) >= have && text[:have] == result.Reasoning {
+		if len(text) > have {
+			feedReasoning(result, sink, text[have:])
+		}
+		return
+	}
+	feedReasoning(result, sink, text)
+}
+
+func reasoningArrayJoin(sb *strings.Builder, arr any) {
+	list, ok := arr.([]any)
+	if !ok {
+		return
+	}
+	for _, raw := range list {
+		var t string
+		switch v := raw.(type) {
+		case string:
+			t = v
+		case map[string]any:
+			t = stringOf(v["text"])
+		}
+		if t == "" {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(t)
+	}
+}
+
+// encryptedTextLooksLikeReasoning 保守判定 encrypted_content 是否为明文思考：
+// 标准密文是 base64（含 + / = _ -），只允许字母数字/空白/常见标点，且同时有字母数字与文本信号。
+func encryptedTextLooksLikeReasoning(s string) bool {
+	if s == "" || !utf8.ValidString(s) || len(s) > 262144 {
+		return false
+	}
+	hasWord := false
+	hasTextSignal := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			hasTextSignal = true
+			continue
+		}
+		if c < 0x20 || c == 0x7f {
+			return false
+		}
+		if c >= 0x80 {
+			hasWord = true
+			hasTextSignal = true
+			continue
+		}
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			hasWord = true
+			continue
+		}
+		if strings.IndexByte(".,;:!?'\"()[]{}<>", c) >= 0 {
+			hasWord = true
+			hasTextSignal = true
+			continue
+		}
+		return false
+	}
+	return hasWord && hasTextSignal
+}
+
+func reasoningItemText(item map[string]any) string {
+	if item == nil {
+		return ""
+	}
+	if t, _ := item["type"].(string); t != "reasoning" {
+		return ""
+	}
+	var sb strings.Builder
+	if arr, ok := item["content"]; ok {
+		reasoningArrayJoin(&sb, arr)
+	}
+	if arr, ok := item["summary"]; ok {
+		reasoningArrayJoin(&sb, arr)
+	}
+	if sb.Len() == 0 {
+		if enc := stringOf(item["encrypted_content"]); encryptedTextLooksLikeReasoning(enc) {
+			sb.WriteString(enc)
+		}
+	}
+	return sb.String()
+}
+
+func feedReasoningItem(result *StreamResult, sink events.Sink, item map[string]any) {
+	if t := reasoningItemText(item); t != "" {
+		feedReasoningMerged(result, sink, t)
+	}
+}
+
 // StreamResponsesAPI 调用 Responses API 流式接口
 func StreamResponsesAPI(ctx context.Context, messages []map[string]any, sink events.Sink, sessionID string) (*StreamResult, error) {
 	instructions, inputItems := splitInstructions(messages)
@@ -509,15 +641,21 @@ func StreamResponsesAPI(ctx context.Context, messages []map[string]any, sink eve
 			// reasoning_summary_text：LiteLLM 等网关把思维链放在 reasoning.summary（摘要文本）里，
 			// 两者语义相同（模型的思考过程），统一累积并流式渲染。
 			if delta := stringOf(ev["delta"]); delta != "" {
-				result.Reasoning += delta
-				events.Emit(sink, map[string]any{"t": "reasoning", "content": delta})
+				feedReasoning(result, sink, delta)
 			}
-		case (ctype == "response.reasoning_text.done" || ctype == "response.reasoning_summary_text.done") && result.Reasoning == "":
-			// 兜底：个别网关不逐字发送 delta，只在 done 里给完整文本
-			if text := stringOf(ev["text"]); text != "" {
-				result.Reasoning = text
-				events.Emit(sink, map[string]any{"t": "reasoning", "content": text})
+		case ctype == "response.reasoning_text.done" || ctype == "response.reasoning_summary_text.done":
+			// 兜底：个别网关不逐字发送 delta，只在 done 里给完整文本；合并去重
+			text := stringOf(ev["text"])
+			if text == "" {
+				text = stringOf(ev["delta"])
 			}
+			if text != "" {
+				feedReasoningMerged(result, sink, text)
+			}
+		case ctype == "response.output_item.done":
+			// 有的网关把思考放在 reasoning output item 里，没有 reasoning delta
+			item, _ := ev["item"].(map[string]any)
+			feedReasoningItem(result, sink, item)
 		case ctype == "response.output_text.delta":
 			if delta := stringOf(ev["delta"]); delta != "" {
 				result.Content += delta
@@ -529,6 +667,14 @@ func StreamResponsesAPI(ctx context.Context, messages []map[string]any, sink eve
 				result.Usage = normalizeUsage(u)
 			}
 			result.OutputItems = extractOutputItems(final["output"])
+			// 没有 output_item.done 时，completed 里的 reasoning item 是最后机会；已流过的去重
+			if outputList, ok := final["output"].([]any); ok {
+				for _, raw := range outputList {
+					if item, ok := raw.(map[string]any); ok {
+						feedReasoningItem(result, sink, item)
+					}
+				}
+			}
 		case ctype == "response.failed":
 			resp, _ := ev["response"].(map[string]any)
 			errObj, _ := resp["error"].(map[string]any)
@@ -789,15 +935,257 @@ func persist(sessionID, ovSessionID string, msgs []map[string]any) {
 	recall.OpenVikingCapture(ovSessionID, msgs)
 }
 
+// ---------- 上下文压缩（硬水位 / todo 注入） ----------
+
+const compressMaxChars = 60000
+
+type hardState struct {
+	Reminded bool
+}
+
+func buildTodoAttachMessage(sessionID string) map[string]any {
+	if sessionID == "" {
+		return nil
+	}
+	block, _ := tools.TodoBlockForSession(sessionID)
+	if block == "" {
+		return nil
+	}
+	return map[string]any{"role": db.InsertUserRole, "content": block}
+}
+
+func latestTodoBlockContent(messages []map[string]any) (string, bool) {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if isTodoBlockMessage(messages[i]) {
+			return contentText(messages[i]), true
+		}
+	}
+	return "", false
+}
+
+func attachTodoBlock(messages []map[string]any, sessionID, ovSessionID string, msg map[string]any) ([]map[string]any, map[string]any) {
+	if msg == nil {
+		msg = buildTodoAttachMessage(sessionID)
+	}
+	if msg == nil {
+		return messages, nil
+	}
+	newContent := stringOf(msg["content"])
+	if cur, ok := latestTodoBlockContent(messages); ok && cur == newContent {
+		return messages, nil
+	}
+	messages = append(messages, msg)
+	persist(sessionID, ovSessionID, []map[string]any{msg})
+	return messages, msg
+}
+
+func compressMessages(sink events.Sink, messages []map[string]any, summaryText, reason string,
+	snap *ContextSnapshot, sessionID, ovSessionID string, newHistory *[]map[string]any,
+	mode string, writeDoc bool) []map[string]any {
+	summaryText = strings.TrimSpace(summaryText)
+	if summaryText == "" {
+		return messages
+	}
+	runes := []rune(summaryText)
+	if len(runes) > compressMaxChars {
+		summaryText = strings.TrimRightFunc(string(runes[:compressMaxChars]), unicode.IsSpace) +
+			"\n…（超出上限，已截断）"
+	}
+	var uidVal any
+	if writeDoc && sessionID != "" && mode == "local" {
+		// 兼容旧调用：本地兜底摘要只作用于当前内存上下文，不生成摘要版本 / 写正式文档。
+		if id, _, err := db.SaveHandoff(sessionID, summaryText); err == nil {
+			uidVal = id
+		} else {
+			events.Warning(sink, "自动压缩摘要已生效，但持久化交接文档失败："+err.Error(), "context_compress_save_failed")
+		}
+	}
+	beforeCount := len(messages)
+	beforeSnap := snap
+	if beforeSnap == nil {
+		s := snapshotForContext(messages, nil, nil)
+		beforeSnap = &s
+	}
+	todoMsg := buildTodoAttachMessage(sessionID)
+	var extra []map[string]any
+	if todoMsg != nil {
+		extra = []map[string]any{todoMsg}
+	}
+	newMessages := rebuildMessages(messages, summaryText, RebuildOptions{
+		Reason:        reason,
+		Limit:         beforeSnap.Limit,
+		ExtraMessages: extra,
+	})
+	messages = newMessages
+	if todoMsg != nil {
+		messages, _ = attachTodoBlock(messages, sessionID, ovSessionID, todoMsg)
+	}
+	afterSnap := snapshotForContext(messages, nil, nil)
+	if newHistory != nil {
+		for _, m := range messages {
+			if role, _ := m["role"].(string); role == db.InsertUserRole {
+				if strings.HasPrefix(contentText(m), "<history>") {
+					*newHistory = append(*newHistory, m)
+					break
+				}
+			}
+		}
+	}
+	_ = uidVal
+
+	if reason == "manual" {
+		msg := fmt.Sprintf("已按 compress_context 交接文档压缩当前上下文：%d → %d 条消息，估算 %d tokens（%.1f%%）",
+			beforeCount, len(messages), afterSnap.Used, afterSnap.Percent*100)
+		events.Warning(sink, msg, "context_manual_compressed")
+	} else {
+		hard := config.ContextHardPercent
+		msg := fmt.Sprintf("上下文达到硬水位 %.0f%%（约 %d tokens），已自动压缩（本地规则）："+
+			"%d → %d 条消息，现约 %d tokens（%.1f%%）",
+			hard*100, beforeSnap.Used, beforeCount, len(messages), afterSnap.Used, afterSnap.Percent*100)
+		events.Warning(sink, msg, "context_auto_compressed")
+	}
+	return messages
+}
+
+func injectHardReminder(sink events.Sink, messages []map[string]any, snap ContextSnapshot,
+	sessionID, ovSessionID string, newHistory *[]map[string]any) []map[string]any {
+	hintMsg := map[string]any{"role": db.InsertUserRole, "content": buildHardHint(snap)}
+	messages = append(messages, hintMsg)
+	if newHistory != nil {
+		*newHistory = append(*newHistory, hintMsg)
+	}
+	persist(sessionID, ovSessionID, []map[string]any{hintMsg})
+	events.Warning(sink, fmt.Sprintf("上下文约 %.1f%%（%s/%s tokens）已达硬水位，已注入 compress_context 压缩指令",
+		snap.Percent*100, formatTokens(snap.Used), formatTokens(snap.Limit)), "context_hard_watermark")
+	return messages
+}
+
+// maybeAutoCompress 硬水位检查点处理，返回 updated messages 与 "compressed" / "reminded" / ""。
+func maybeAutoCompress(sink events.Sink, messages []map[string]any, usage *Usage, sessionID, ovSessionID string,
+	newHistory *[]map[string]any, extraMessages []map[string]any, state *hardState, allowRemind bool) ([]map[string]any, string) {
+	snap := snapshotForContext(messages, usage, extraMessages)
+	if !hardDue(snap) {
+		return messages, ""
+	}
+	if state == nil {
+		state = &hardState{}
+	}
+	if !state.Reminded && allowRemind {
+		messages = injectHardReminder(sink, messages, snap, sessionID, ovSessionID, newHistory)
+		state.Reminded = true
+		return messages, "reminded"
+	}
+	summary := buildLocalSummary(messages, &snap)
+	if strings.TrimSpace(summary) == "" {
+		return messages, ""
+	}
+	messages = compressMessages(sink, messages, summary, "auto", &snap, sessionID, ovSessionID,
+		newHistory, "local", true)
+	state.Reminded = false
+	return messages, "compressed"
+}
+
+func stripHandoffTags(text string) string {
+	text = strings.TrimSpace(text)
+	if strings.HasPrefix(text, db.HandoffOpen) {
+		text = strings.TrimSpace(text[len(db.HandoffOpen):])
+	}
+	if strings.HasSuffix(text, db.HandoffClose) {
+		text = strings.TrimRightFunc(text[:len(text)-len(db.HandoffClose)], unicode.IsSpace)
+	}
+	return text
+}
+
+func findCompressHandoff(toolResults []map[string]any, sessionID string) string {
+	var explicit map[string]any
+	legacyUID := ""
+	for _, tr := range toolResults {
+		if tr == nil {
+			continue
+		}
+		if role, _ := tr["role"].(string); role != "tool" {
+			continue
+		}
+		var env map[string]any
+		if err := json.Unmarshal([]byte(stringOf(tr["content"])), &env); err != nil {
+			continue
+		}
+		if env == nil {
+			continue
+		}
+		if status, _ := env["status"].(string); status != "ok" {
+			continue
+		}
+		result, _ := env["result"].(map[string]any)
+		if result == nil {
+			continue
+		}
+		if truthyAny(result["requested_compress"]) || truthyAny(result["compress_requested"]) {
+			explicit = result
+		} else if truthyAny(result["saved"]) && stringOf(result["uid"]) != "" {
+			if _, hasVersion := result["summary_version"]; !hasVersion {
+				legacyUID = stringOf(result["uid"])
+			}
+		}
+	}
+	if explicit != nil {
+		text := ""
+		threadID := stringOf(explicit["thread_id"])
+		version := intOf(explicit["summary_version"])
+		if threadID != "" && version != 0 {
+			if row, ok := db.GetSummaryVersion(threadID, version); ok && row != nil {
+				text = row.Content
+			}
+		}
+		if text == "" {
+			uidVal := stringOf(explicit["summary_uid"])
+			if uidVal == "" {
+				uidVal = stringOf(explicit["uid"])
+			}
+			if uidVal != "" {
+				if content, ok := db.GetMessageContent(uidVal); ok && content != "" {
+					text = content
+				} else if content := tools.LastSavedText(uidVal, sessionID); content != "" {
+					text = content
+				}
+			}
+		}
+		if text != "" {
+			if stripped := stripHandoffTags(text); stripped != "" {
+				return stripped
+			}
+		}
+	}
+	if legacyUID == "" {
+		return ""
+	}
+	text := ""
+	if content, ok := db.GetMessageContent(legacyUID); ok && content != "" {
+		text = content
+	} else if content := tools.LastSavedText(legacyUID, sessionID); content != "" {
+		text = content
+	}
+	if text == "" {
+		return ""
+	}
+	return stripHandoffTags(text)
+}
+
 // ChatCompletionWithTools 工具调用循环（协议无关）
 func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sink events.Sink, sessionID, ovSessionID string) (
 	content, reasoning string, total *Usage, assistantMsg map[string]any, allToolResults, newHistoryMsgs []map[string]any, err error,
 ) {
+	hardState := &hardState{}
+	var earlyHistory []map[string]any
+	messages, _ = attachTodoBlock(messages, sessionID, ovSessionID, nil)
+	messages, _ = maybeAutoCompress(sink, messages, nil, sessionID, ovSessionID, &earlyHistory, nil, hardState, true)
+
 	res, err := StreamLLM(ctx, messages, sink, sessionID)
 	if err != nil {
 		return "", "", nil, nil, nil, nil, err
 	}
-	total = setContextMetrics(AddUsage(total, res.Usage), res.Usage)
+	usage := res.Usage
+	total = setContextMetrics(AddUsage(total, usage), usage)
 	var webSearchCalls []map[string]any
 	for _, oi := range res.OutputItems {
 		if t, _ := oi["type"].(string); t == "web_search_call" {
@@ -807,16 +1195,23 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 	assistantMsg = BuildAssistantMsg(res.Content, res.Reasoning, res.ToolCalls, res.OutputItems)
 	content, reasoning = res.Content, res.Reasoning
 
-	// 无工具调用 → 直接返回最终回答
+	// 无工具调用 → 直接返回最终回答（先落库，避免简单问答的回复丢失）
 	if len(res.ToolCalls) == 0 && len(webSearchCalls) == 0 {
 		persist(sessionID, ovSessionID, []map[string]any{assistantMsg})
-		newHistory := []map[string]any{assistantMsg}
-		if hint := maybeContextHint(sink, messages, res.Usage, sessionID, ovSessionID, nil); hint != nil {
-			newHistory = append(newHistory, hint)
+		noToolHistory := append(append([]map[string]any{}, earlyHistory...), assistantMsg)
+		source := append(append([]map[string]any{}, messages...), assistantMsg)
+		updatedSource, action := maybeAutoCompress(sink, source, usage, sessionID, ovSessionID,
+			&noToolHistory, nil, hardState, false)
+		if action == "compressed" {
+			messages = updatedSource
+		} else {
+			messages = maybeContextHint(sink, messages, usage, sessionID, ovSessionID, &noToolHistory, nil)
 		}
-		return content, reasoning, total, assistantMsg, nil, newHistory, nil
+		return content, reasoning, total, assistantMsg, nil, noToolHistory, nil
 	}
 
+	allToolResults = []map[string]any{}
+	newHistoryMsgs = append([]map[string]any{}, earlyHistory...)
 	toolRounds := 0
 	forcedFinal := false
 	for len(res.ToolCalls) > 0 || len(webSearchCalls) > 0 {
@@ -836,16 +1231,7 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 		messages = append(messages, toolResults...)
 		persist(sessionID, ovSessionID, append([]map[string]any{assistantMsg}, toolResults...))
 
-		// ---- 上下文水位：达到阈值时注入压缩提醒，赶在下一次模型调用前生效 ----
-		if hint := maybeContextHint(sink, messages, res.Usage, sessionID, ovSessionID, toolResults); hint != nil {
-			messages = append(messages, hint)
-			newHistoryMsgs = append(newHistoryMsgs, hint)
-		}
-
-		// ---- 插话落地：用户在干活期间追的话，在这里进入上下文 ----
-		// 位置只能在**整批**工具结果之后：掺在并行结果中间会留下没有 output 的
-		// function_call，两个协议都会 400，写进历史后每轮重放还会再错一次。
-		// 插话算「新任务」，工具预算重新计——否则剩两轮时插进来，新要求根本来不及做。
+		// ---- 插话落地：只能在整批工具结果之后 ----
 		if turn := interject.FromContext(ctx); turn != nil {
 			if pending := turn.Drain(); len(pending) > 0 {
 				for _, it := range pending {
@@ -853,15 +1239,14 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 					messages = append(messages, imsg)
 					newHistoryMsgs = append(newHistoryMsgs, imsg)
 					persist(sessionID, ovSessionID, []map[string]any{imsg})
-					turn.Ack(it) // 落库之后才回执，HTTP 才能回 injected
+					turn.Ack(it)
 					events.Interject(sink, it.ID, it.Text, turn.ID)
 				}
 				toolRounds = 0
 			}
 		}
 
-		// ---- 后台事件：本轮跑到一半，之前 run 的任务完成了 → 立刻让模型看见 ----
-		// 与轮次开始同一个通道（internal/notify），区别只是取用时机更早一点。
+		// ---- 后台事件：轮中完成的任务状态更新 ----
 		if bg := notify.Take(sessionID); bg != "" {
 			bgMsg := map[string]any{"role": db.InsertUserRole, "content": bg}
 			messages = append(messages, bgMsg)
@@ -870,7 +1255,40 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 			events.Warning(sink, "已注入后台任务状态更新", "background_task")
 		}
 
-		// step 注入：工具结果回来后基于完整批次重新检索
+		// ---- 模型主动 compress_context：当前轮内立即生效 ----
+		manualSummary := findCompressHandoff(toolResults, sessionID)
+		compressed := false
+		hardAction := ""
+		stepExtra := append([]map[string]any{}, toolResults...)
+		if manualSummary != "" {
+			manualSnap := snapshotForContext(messages, usage, nil)
+			messages = compressMessages(sink, messages, manualSummary, "manual", &manualSnap,
+				sessionID, ovSessionID, &newHistoryMsgs, "manual", false)
+			compressed = true
+			hardState.Reminded = false
+		} else {
+			// todo 状态若在本轮工具调用中变化，下一次模型请求前追加一个新的独立块
+			var todoNew map[string]any
+			messages, todoNew = attachTodoBlock(messages, sessionID, ovSessionID, nil)
+			if todoNew != nil {
+				stepExtra = append(stepExtra, todoNew)
+			}
+			messages, hardAction = maybeAutoCompress(sink, messages, usage, sessionID, ovSessionID,
+				&newHistoryMsgs, stepExtra, hardState, true)
+			if hardAction == "compressed" {
+				compressed = true
+			}
+		}
+		if compressed {
+			// 替换后旧 usage 已不再代表新上下文，重置基线，等下一次响应重新计算
+			usage = nil
+			messages, _ = attachTodoBlock(messages, sessionID, ovSessionID, nil)
+		} else if hardAction != "reminded" {
+			messages = maybeContextHint(sink, messages, usage, sessionID, ovSessionID,
+				&newHistoryMsgs, stepExtra)
+		}
+
+		// ---- 每步召回 ----
 		if config.OVInject == "step" || config.OVInject == "both" {
 			if stepRecall := recall.OpenVikingLoadContext(messages, sessionID); stepRecall != "" {
 				recallMsg := map[string]any{"role": db.InsertUserRole, "content": recall.WrapRecallBlock(stepRecall)}
@@ -879,8 +1297,7 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 			}
 		}
 
-		// 软提醒：轮数较多时建议先总结，但不限制、不终结
-		// 到点与之后每次满 ToolRoundsHint 轮各提醒一次，避免每轮刷屏
+		// ---- 工具轮数软提醒 ----
 		if hint := config.ToolRoundsHint; hint > 0 && toolRounds >= hint && toolRounds%hint == 0 {
 			hintMsg := map[string]any{"role": db.InsertUserRole, "content": toolRoundsHintMsg(toolRounds)}
 			events.Warning(sink, fmt.Sprintf("工具调用已 %d 轮，提示模型可先总结", toolRounds), "tool_rounds_hint")
@@ -894,6 +1311,7 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 		if err != nil {
 			return "", "", total, nil, allToolResults, newHistoryMsgs, err
 		}
+		usage = res.Usage
 		total = setContextMetrics(AddUsage(total, res.Usage), res.Usage)
 		webSearchCalls = nil
 		for _, oi := range res.OutputItems {
@@ -910,7 +1328,12 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 		events.Warning(sink, "工具调用次数已达上限，强制基于已有结果给出最终回答", "max_tool_rounds")
 		messages = append(messages, forceMsg)
 		persist(sessionID, ovSessionID, []map[string]any{forceMsg})
-		newHistoryMsgs = append(newHistoryMsgs, forceMsg)
+		var action string
+		messages, action = maybeAutoCompress(sink, messages, usage, sessionID, ovSessionID,
+			&newHistoryMsgs, []map[string]any{forceMsg}, hardState, true)
+		if action == "compressed" {
+			usage = nil
+		}
 		if config.OVInject == "step" || config.OVInject == "both" {
 			if stepRecall := recall.OpenVikingLoadContext(messages, sessionID); stepRecall != "" {
 				recallMsg := map[string]any{"role": db.InsertUserRole, "content": recall.WrapRecallBlock(stepRecall)}
@@ -922,21 +1345,39 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 		if err != nil {
 			return "", "", total, nil, allToolResults, newHistoryMsgs, err
 		}
+		usage = res.Usage
 		total = setContextMetrics(AddUsage(total, res.Usage), res.Usage)
 		assistantMsg = BuildAssistantMsg(res.Content, res.Reasoning, res.ToolCalls, res.OutputItems)
 		content, reasoning = res.Content, res.Reasoning
+		newHistoryMsgs = append(newHistoryMsgs, forceMsg)
 	}
 
 	// 落库前剥离孤儿工具调用
-	_, hadCalls := assistantMsg["tool_calls"]
+	hadCalls := false
+	if tcs, ok := assistantMsg["tool_calls"].([]map[string]any); ok && len(tcs) > 0 {
+		hadCalls = true
+	}
+	hasOrphanItem := false
+	if items, ok := assistantMsg["output_items"].([]map[string]any); ok {
+		for _, it := range items {
+			if t, _ := it["type"].(string); t == "function_call" {
+				hasOrphanItem = true
+				break
+			}
+		}
+	}
 	assistantMsg = db.StripToolCalls(assistantMsg)
-	if hadCalls {
+	if hadCalls || hasOrphanItem {
 		events.Warning(sink, "最终轮模型仍请求调用工具，已剥离该调用以保证历史可重放", "orphan_tool_calls")
 	}
 	newHistoryMsgs = append(newHistoryMsgs, assistantMsg)
 	persist(sessionID, ovSessionID, []map[string]any{assistantMsg})
-	if hint := maybeContextHint(sink, messages, res.Usage, sessionID, ovSessionID, nil); hint != nil {
-		newHistoryMsgs = append(newHistoryMsgs, hint)
+	messages, action := maybeAutoCompress(sink, messages, usage, sessionID, ovSessionID,
+		&newHistoryMsgs, nil, hardState, false)
+	if action != "compressed" {
+		messages = maybeContextHint(sink, messages, usage, sessionID, ovSessionID,
+			&newHistoryMsgs, nil)
 	}
+	_ = messages
 	return content, reasoning, total, assistantMsg, allToolResults, newHistoryMsgs, nil
 }

@@ -42,15 +42,16 @@ var (
 	exampleConfig string
 
 	// ===== LLM =====
-	APIKey        string
-	BaseURL       string
-	Model         string
-	APIType       string // responses | chat
-	Provider      string // deepseek | opencode-go
+	APIKey   string
+	BaseURL  string
+	Model    string
+	APIType  string // responses | chat
+	Provider string // deepseek | opencode-go
+	// SessionHeader 会话标识请求头（如 x-opencode-session）：发送的是会话 id 的哈希令牌。
 	SessionHeader string
 	UserAgent     string
 	// ExtraHeaders：LLM_EXTRA_HEADERS 解析出的额外请求头（k=v,k2=v2）；
-	// 值里的 {session} 会替换成当前会话 id，空值表示删除该请求头。
+	// 值里的 {session} 会替换成当前会话 id 的哈希令牌，空值表示删除该请求头。
 	ExtraHeaders map[string]string
 
 	// ===== 出站 HTTPS / 自签证书 =====
@@ -78,6 +79,18 @@ var (
 	ContextWindowTokens      int
 	ContextCompactThreshold  float64
 	ContextCompactRepeatStep float64
+	// 硬水位自动压缩：达到 CONTEXT_HARD_PERCENT 先注入 compress_context 指令，
+	// 已提醒过仍触发则回退确定性本地摘要/截断兜底。
+	ContextAutoCompress bool
+	ContextHardPercent  float64
+	// 压缩重建时保留的最近消息单元数与单条工具结果字符上限。
+	ContextKeepMessages  int
+	ContextKeepToolChars int
+	// Todo 注入预算（只影响注入块，不影响正式存储）。
+	TodoInjectMaxItems int
+	TodoInjectMaxChars int
+	// 摘要查看/分页默认每页字符数。
+	SummaryPageChars int
 
 	// ===== 命令输出修剪（后端 rtk-web 实现）=====
 	// execute_system_command 的输出先交给修剪服务压缩；服务不可达、超时、非 2xx
@@ -660,6 +673,31 @@ func Load() {
 	ContextCompactRepeatStep = float(envMap, "CONTEXT_COMPACT_REPEAT_STEP", 0.10)
 	if ContextCompactRepeatStep <= 0 || ContextCompactRepeatStep >= 1 {
 		ContextCompactRepeatStep = 0.10
+	}
+	ContextAutoCompress = boolean(envMap, "CONTEXT_AUTO_COMPRESS", true)
+	ContextHardPercent = float(envMap, "CONTEXT_HARD_PERCENT", 0.50)
+	if ContextHardPercent < 0 || ContextHardPercent > 1 {
+		ContextHardPercent = 0.50
+	}
+	ContextKeepMessages = integer(envMap, "CONTEXT_KEEP_MESSAGES", 8)
+	if ContextKeepMessages < 0 {
+		ContextKeepMessages = 8
+	}
+	ContextKeepToolChars = integer(envMap, "CONTEXT_KEEP_TOOL_CHARS", 4000)
+	if ContextKeepToolChars < 200 {
+		ContextKeepToolChars = 4000
+	}
+	TodoInjectMaxItems = integer(envMap, "TODO_INJECT_MAX_ITEMS", 20)
+	if TodoInjectMaxItems < 1 {
+		TodoInjectMaxItems = 20
+	}
+	TodoInjectMaxChars = integer(envMap, "TODO_INJECT_MAX_CHARS", 2000)
+	if TodoInjectMaxChars < 100 {
+		TodoInjectMaxChars = 2000
+	}
+	SummaryPageChars = integer(envMap, "SUMMARY_PAGE_CHARS", 4000)
+	if SummaryPageChars < 100 {
+		SummaryPageChars = 4000
 	}
 
 	TrimEnabled = boolean(envMap, "OUTPUT_TRIM_ENABLED", true)

@@ -95,6 +95,64 @@ CREATE TABLE IF NOT EXISTS handoff_applied (
     applied_session TEXT NOT NULL DEFAULT '',
     applied_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS work_threads (
+    thread_id   TEXT PRIMARY KEY,
+    todo_version INTEGER NOT NULL DEFAULT 0,
+    rev         INTEGER NOT NULL DEFAULT 0,
+    created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    synced      INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS session_work (
+    session_id             TEXT PRIMARY KEY,
+    thread_id              TEXT NOT NULL,
+    pinned_summary_version INTEGER NULL,
+    pinned_at              TIMESTAMP NULL,
+    rev                    INTEGER NOT NULL DEFAULT 1,
+    synced                 INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS todo_items (
+    uid          TEXT PRIMARY KEY,
+    thread_id    TEXT NOT NULL,
+    number       INTEGER NOT NULL,
+    content      TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending',
+    position     INTEGER NOT NULL DEFAULT 0,
+    created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    completed_at TIMESTAMP NULL,
+    deleted_at   TIMESTAMP NULL,
+    rev          INTEGER NOT NULL DEFAULT 1,
+    synced       INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (thread_id, number)
+);
+CREATE INDEX IF NOT EXISTS idx_todo_thread ON todo_items (thread_id, deleted_at, number);
+CREATE TABLE IF NOT EXISTS summary_versions (
+    uid        TEXT PRIMARY KEY,
+    thread_id  TEXT NOT NULL,
+    version    INTEGER NOT NULL,
+    content    TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    synced     INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (thread_id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_summary_thread ON summary_versions (thread_id, version);
+CREATE TABLE IF NOT EXISTS thread_handoffs (
+    uid             TEXT PRIMARY KEY,
+    thread_id       TEXT NOT NULL,
+    session_id      TEXT NOT NULL DEFAULT '',
+    applied         INTEGER NOT NULL DEFAULT 0,
+    applied_session TEXT NOT NULL DEFAULT '',
+    applied_at      TIMESTAMP NULL,
+    reason          TEXT NOT NULL DEFAULT '',
+    rev             INTEGER NOT NULL DEFAULT 1,
+    created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    synced          INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_handoff_pending ON thread_handoffs (applied, rev);
 `
 
 // ResolveBackend 初始化 SQLite，并在配置允许时开启 MySQL 同步
@@ -115,6 +173,9 @@ func ResolveBackend(sink events.Sink) error {
 	conn.Exec("UPDATE chat_messages SET uid = 'legacy-' || id WHERE uid IS NULL OR uid = ''")
 	conn.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_msg_uid ON chat_messages (uid)")
 	conn.Exec("CREATE INDEX IF NOT EXISTS idx_session_id ON chat_messages (session_id, id)")
+	if err := migrateLegacyHandoffs(conn); err != nil {
+		return fmt.Errorf("SQLite 迁移旧交接失败: %w", err)
+	}
 	ready = true
 
 	if config.DBOnline && config.MySQLConfigured() {
@@ -168,6 +229,59 @@ func initSchemaMySQL(conn *sql.DB) error {
 			KEY idx_session_id (session_id, id),
 			UNIQUE KEY uidx_msg_uid (uid)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS work_threads (
+			thread_id    VARCHAR(64) NOT NULL PRIMARY KEY,
+			todo_version INT NOT NULL DEFAULT 0,
+			rev          INT NOT NULL DEFAULT 0,
+			created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS session_work (
+			session_id             VARCHAR(64) NOT NULL PRIMARY KEY,
+			thread_id              VARCHAR(64) NOT NULL,
+			pinned_summary_version INT NULL,
+			pinned_at              DATETIME NULL,
+			rev                    INT NOT NULL DEFAULT 1
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS todo_items (
+			uid          VARCHAR(64) NOT NULL PRIMARY KEY,
+			thread_id    VARCHAR(64) NOT NULL,
+			number       INT NOT NULL,
+			content      TEXT NOT NULL,
+			status       VARCHAR(20) NOT NULL DEFAULT 'pending',
+			position     INT NOT NULL DEFAULT 0,
+			created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			completed_at DATETIME NULL,
+			deleted_at   DATETIME NULL,
+			rev          INT NOT NULL DEFAULT 1,
+			UNIQUE KEY uidx_todo_number (thread_id, number),
+			KEY idx_todo_thread (thread_id, deleted_at, number)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS summary_versions (
+			uid        VARCHAR(64) NOT NULL PRIMARY KEY,
+			thread_id  VARCHAR(64) NOT NULL,
+			version    INT NOT NULL,
+			content    MEDIUMTEXT NOT NULL,
+			source     VARCHAR(32) NOT NULL,
+			session_id VARCHAR(64) NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			UNIQUE KEY uidx_summary_version (thread_id, version),
+			KEY idx_summary_thread (thread_id, version)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS thread_handoffs (
+			uid             VARCHAR(64) NOT NULL PRIMARY KEY,
+			thread_id       VARCHAR(64) NOT NULL,
+			session_id      VARCHAR(64) NOT NULL DEFAULT '',
+			applied         TINYINT NOT NULL DEFAULT 0,
+			applied_session VARCHAR(64) NOT NULL DEFAULT '',
+			applied_at      DATETIME NULL,
+			reason          VARCHAR(32) NOT NULL DEFAULT '',
+			rev             INT NOT NULL DEFAULT 1,
+			created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			KEY idx_handoff_pending (applied, rev)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, s := range stmts {
 		if _, err := conn.Exec(s); err != nil {
@@ -189,17 +303,26 @@ func metaSet(conn *sql.DB, key, value string) {
 
 // baselineOnlineSync 开启在线同步时取基线：之前的历史不回传
 func baselineOnlineSync() {
-	if v, _ := metaGet(sqliteDB, "online_epoch"); v == "1" {
-		return
+	epoch, _ := metaGet(sqliteDB, "online_epoch")
+	epochTransition := epoch != "1"
+	if epochTransition {
+		var msgMax, sessMax int
+		sqliteDB.QueryRow("SELECT COALESCE(MAX(id), 0) FROM chat_messages").Scan(&msgMax)
+		sqliteDB.QueryRow("SELECT COALESCE(MAX(rowid), 0) FROM chat_sessions").Scan(&sessMax)
+		sqliteDB.Exec("UPDATE chat_messages SET synced=1 WHERE id<=?", msgMax)
+		sqliteDB.Exec("UPDATE chat_sessions SET synced=1 WHERE rowid<=?", sessMax)
+		metaSet(sqliteDB, "online_epoch", "1")
+		metaSet(sqliteDB, "online_baseline_msg", fmt.Sprint(msgMax))
+		metaSet(sqliteDB, "online_baseline_sess", fmt.Sprint(sessMax))
 	}
-	var msgMax, sessMax int
-	sqliteDB.QueryRow("SELECT COALESCE(MAX(id), 0) FROM chat_messages").Scan(&msgMax)
-	sqliteDB.QueryRow("SELECT COALESCE(MAX(rowid), 0) FROM chat_sessions").Scan(&sessMax)
-	sqliteDB.Exec("UPDATE chat_messages SET synced=1 WHERE id<=?", msgMax)
-	sqliteDB.Exec("UPDATE chat_sessions SET synced=1 WHERE rowid<=?", sessMax)
-	metaSet(sqliteDB, "online_epoch", "1")
-	metaSet(sqliteDB, "online_baseline_msg", fmt.Sprint(msgMax))
-	metaSet(sqliteDB, "online_baseline_sess", fmt.Sprint(sessMax))
+	if workBase, _ := metaGet(sqliteDB, "online_baseline_work_v1"); epochTransition || workBase != "1" {
+		for _, table := range []string{
+			"work_threads", "session_work", "todo_items", "summary_versions", "thread_handoffs",
+		} {
+			sqliteDB.Exec("UPDATE " + table + " SET synced=1")
+		}
+		metaSet(sqliteDB, "online_baseline_work_v1", "1")
+	}
 }
 
 func markOnlineDisabled() {
@@ -233,11 +356,21 @@ func SessionExists(id string) bool {
 }
 
 func CreateSession(id string) {
-	mu.Lock()
-	sqliteDB.Exec(
-		"INSERT INTO chat_sessions (id, synced) VALUES (?, 0) "+
-			"ON CONFLICT(id) DO UPDATE SET status='active', updated_at=CURRENT_TIMESTAMP, synced=0", id)
-	mu.Unlock()
+	CreateSessionWithThread(id, "", nil)
+}
+
+// CreateSessionWithThread 新建会话并写入线程关联（threadID 为空时创建新线程）。
+func CreateSessionWithThread(id, threadID string, pinnedSummaryVersion *int) {
+	err := withSQLiteTx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(
+			"INSERT INTO chat_sessions (id, synced) VALUES (?, 0) "+
+				"ON CONFLICT(id) DO UPDATE SET status='active', updated_at=CURRENT_TIMESTAMP, synced=0", id); err != nil {
+			return err
+		}
+		_, err := ensureSessionWorkTx(tx, id, threadID, pinnedSummaryVersion)
+		return err
+	})
+	_ = err
 	go SyncPending(nil)
 }
 
@@ -263,64 +396,14 @@ const (
 	HandoffClose = "</history>"
 )
 
-// Handoff 待生效的交接文档。
-type Handoff struct {
-	UID       string
-	SessionID string
-	Content   string
-	CreatedAt string
-}
-
-// SaveHandoff 把交接文档写入当前会话（role=insert_user），返回 (uid, 正文字符数)。
+// SaveHandoff 旧接口兼容：仅返回 uid 与正文字符数，不写 chat_messages / 摘要版本 /
+// 交接记录。正式摘要版本由 SaveSummaryAndHandoff 写入。
 func SaveHandoff(sessionID, body string) (string, int, error) {
 	text := strings.TrimSpace(body)
 	if text == "" {
 		return "", 0, fmt.Errorf("交接文档内容为空")
 	}
-	content := HandoffOpen + "\n" + text + "\n" + HandoffClose
-	id := uid()
-	mu.Lock()
-	// 同一时刻只保留一份待生效文档：旧文档标记为已失效但仍留在历史中。
-	sqliteDB.Exec("INSERT OR IGNORE INTO handoff_applied (uid, applied_session) "+
-		"SELECT uid, '' FROM chat_messages WHERE role=? AND substr(content, 1, ?) = ?",
-		InsertUserRole, len([]rune(HandoffOpen)), HandoffOpen)
-	sqliteDB.Exec(
-		"INSERT INTO chat_messages (uid, session_id, role, content, synced) VALUES (?,?,?,?,0)",
-		id, sessionID, InsertUserRole, content)
-	sqliteDB.Exec("UPDATE chat_sessions SET updated_at=CURRENT_TIMESTAMP, synced=0 WHERE id=?", sessionID)
-	mu.Unlock()
-	go SyncPending(nil)
-	return id, len([]rune(text)), nil
-}
-
-// PendingHandoff 取最近一条未生效的交接文档。
-func PendingHandoff() (Handoff, bool) {
-	mu.Lock()
-	defer mu.Unlock()
-	var h Handoff
-	err := sqliteDB.QueryRow(
-		"SELECT m.uid, m.session_id, m.content, m.created_at FROM chat_messages m "+
-			"WHERE m.role=? AND substr(m.content, 1, ?) = ? "+
-			"AND NOT EXISTS (SELECT 1 FROM handoff_applied a WHERE a.uid = m.uid) "+
-			"ORDER BY m.id DESC LIMIT 1",
-		InsertUserRole, len([]rune(HandoffOpen)), HandoffOpen).Scan(&h.UID, &h.SessionID, &h.Content, &h.CreatedAt)
-	if err != nil {
-		return Handoff{}, false
-	}
-	return h, true
-}
-
-// ApplyHandoff 标记交接文档已在 sessionID 生效。
-func ApplyHandoff(uid, sessionID string) {
-	if uid == "" {
-		return
-	}
-	mu.Lock()
-	sqliteDB.Exec(
-		"INSERT INTO handoff_applied (uid, applied_session) VALUES (?,?) "+
-			"ON CONFLICT(uid) DO UPDATE SET applied_session=excluded.applied_session, applied_at=CURRENT_TIMESTAMP",
-		uid, sessionID)
-	mu.Unlock()
+	return uid(), len([]rune(text)), nil
 }
 
 func CountUserTurns(sessionID string) int {
@@ -434,8 +517,12 @@ func LoadMessages(sessionID string) []map[string]any {
 		if err := rows.Scan(&role, &content, &toolCallsJSON, &toolCallID, &reasoning, &outputItemsJSON); err != nil {
 			continue
 		}
+		contentStr := strings.ToValidUTF8(content.String, "\uFFFD")
 		r := chatRole(role)
-		m := map[string]any{"role": r, "content": strings.ToValidUTF8(content.String, "\uFFFD")}
+		if role == InsertUserRole && strings.HasPrefix(contentStr, "<todo version=") {
+			r = InsertUserRole
+		}
+		m := map[string]any{"role": r, "content": contentStr}
 		if r == "assistant" {
 			if toolCallsJSON.Valid && toolCallsJSON.String != "" {
 				var tcs []map[string]any
@@ -677,33 +764,25 @@ func toItemList(v any) []map[string]any {
 
 // ---------- 在线同步（SQLite → MySQL，幂等） ----------
 
-// SyncPending 把 SQLite 中 synced=0 的会话/消息推送到 MySQL
+// SyncPending 把 SQLite 中 synced=0 的会话/消息/工作状态推送到 MySQL
 func SyncPending(sink events.Sink) {
 	if !syncEnabled || mysqlDB == nil || sqliteDB == nil {
 		return
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	sessRows, err := sqliteDB.Query("SELECT id, status, created_at, updated_at FROM chat_sessions WHERE synced=0")
-	if err != nil {
-		return
-	}
 	type sessRow struct{ ID, Status, Created, Updated string }
 	var sessions []sessRow
-	for sessRows.Next() {
-		var s sessRow
-		if sessRows.Scan(&s.ID, &s.Status, &s.Created, &s.Updated) == nil {
-			sessions = append(sessions, s)
+	if rows, err := sqliteDB.Query("SELECT id, status, created_at, updated_at FROM chat_sessions WHERE synced=0"); err == nil {
+		for rows.Next() {
+			var s sessRow
+			if rows.Scan(&s.ID, &s.Status, &s.Created, &s.Updated) == nil {
+				sessions = append(sessions, s)
+			}
 		}
+		rows.Close()
 	}
-	sessRows.Close()
 
-	msgRows, err := sqliteDB.Query(
-		"SELECT id, uid, session_id, role, content, tool_calls_json, tool_call_id, reasoning_content, output_items_json, created_at " +
-			"FROM chat_messages WHERE synced=0 ORDER BY id")
-	if err != nil {
-		return
-	}
 	type msgRow struct {
 		ID        int64
 		UID       string
@@ -717,15 +796,134 @@ func SyncPending(sink events.Sink) {
 		Created   string
 	}
 	var messages []msgRow
-	for msgRows.Next() {
-		var m msgRow
-		if msgRows.Scan(&m.ID, &m.UID, &m.SessionID, &m.Role, &m.Content, &m.ToolCalls, &m.CallID, &m.Reasoning, &m.OutItems, &m.Created) == nil {
-			messages = append(messages, m)
+	if rows, err := sqliteDB.Query(
+		"SELECT id, uid, session_id, role, content, tool_calls_json, tool_call_id, reasoning_content, output_items_json, created_at " +
+			"FROM chat_messages WHERE synced=0 ORDER BY id"); err == nil {
+		for rows.Next() {
+			var m msgRow
+			if rows.Scan(&m.ID, &m.UID, &m.SessionID, &m.Role, &m.Content, &m.ToolCalls,
+				&m.CallID, &m.Reasoning, &m.OutItems, &m.Created) == nil {
+				messages = append(messages, m)
+			}
 		}
+		rows.Close()
 	}
-	msgRows.Close()
 
-	if len(sessions) == 0 && len(messages) == 0 {
+	type threadRow struct {
+		ThreadID    string
+		TodoVersion int
+		Rev         int
+		Created     string
+		Updated     string
+	}
+	var threads []threadRow
+	if rows, err := sqliteDB.Query(
+		"SELECT thread_id, todo_version, rev, created_at, updated_at FROM work_threads WHERE synced=0"); err == nil {
+		for rows.Next() {
+			var t threadRow
+			if rows.Scan(&t.ThreadID, &t.TodoVersion, &t.Rev, &t.Created, &t.Updated) == nil {
+				threads = append(threads, t)
+			}
+		}
+		rows.Close()
+	}
+
+	type workRow struct {
+		SessionID            string
+		ThreadID             string
+		PinnedSummaryVersion sql.NullInt64
+		PinnedAt             sql.NullString
+		Rev                  int
+	}
+	var sessionWork []workRow
+	if rows, err := sqliteDB.Query(
+		"SELECT session_id, thread_id, pinned_summary_version, pinned_at, rev FROM session_work WHERE synced=0"); err == nil {
+		for rows.Next() {
+			var w workRow
+			if rows.Scan(&w.SessionID, &w.ThreadID, &w.PinnedSummaryVersion, &w.PinnedAt, &w.Rev) == nil {
+				sessionWork = append(sessionWork, w)
+			}
+		}
+		rows.Close()
+	}
+
+	type todoSyncRow struct {
+		UID         string
+		ThreadID    string
+		Number      int
+		Content     string
+		Status      string
+		Position    int
+		Created     string
+		Updated     string
+		CompletedAt sql.NullString
+		DeletedAt   sql.NullString
+		Rev         int
+	}
+	var todos []todoSyncRow
+	if rows, err := sqliteDB.Query(
+		"SELECT uid, thread_id, number, content, status, position, created_at, updated_at, " +
+			"completed_at, deleted_at, rev FROM todo_items WHERE synced=0 ORDER BY rowid"); err == nil {
+		for rows.Next() {
+			var t todoSyncRow
+			if rows.Scan(&t.UID, &t.ThreadID, &t.Number, &t.Content, &t.Status, &t.Position,
+				&t.Created, &t.Updated, &t.CompletedAt, &t.DeletedAt, &t.Rev) == nil {
+				todos = append(todos, t)
+			}
+		}
+		rows.Close()
+	}
+
+	type summarySyncRow struct {
+		UID       string
+		ThreadID  string
+		Version   int
+		Content   string
+		Source    string
+		SessionID string
+		Created   string
+	}
+	var summaries []summarySyncRow
+	if rows, err := sqliteDB.Query(
+		"SELECT uid, thread_id, version, content, source, session_id, created_at " +
+			"FROM summary_versions WHERE synced=0 ORDER BY rowid"); err == nil {
+		for rows.Next() {
+			var sm summarySyncRow
+			if rows.Scan(&sm.UID, &sm.ThreadID, &sm.Version, &sm.Content, &sm.Source, &sm.SessionID, &sm.Created) == nil {
+				summaries = append(summaries, sm)
+			}
+		}
+		rows.Close()
+	}
+
+	type handoffSyncRow struct {
+		UID            string
+		ThreadID       string
+		SessionID      string
+		Applied        int
+		AppliedSession string
+		AppliedAt      sql.NullString
+		Reason         string
+		Rev            int
+		Created        string
+		Updated        string
+	}
+	var handoffs []handoffSyncRow
+	if rows, err := sqliteDB.Query(
+		"SELECT uid, thread_id, session_id, applied, applied_session, applied_at, reason, rev, " +
+			"created_at, updated_at FROM thread_handoffs WHERE synced=0"); err == nil {
+		for rows.Next() {
+			var h handoffSyncRow
+			if rows.Scan(&h.UID, &h.ThreadID, &h.SessionID, &h.Applied, &h.AppliedSession,
+				&h.AppliedAt, &h.Reason, &h.Rev, &h.Created, &h.Updated) == nil {
+				handoffs = append(handoffs, h)
+			}
+		}
+		rows.Close()
+	}
+
+	if len(sessions) == 0 && len(messages) == 0 && len(threads) == 0 && len(sessionWork) == 0 &&
+		len(todos) == 0 && len(summaries) == 0 && len(handoffs) == 0 {
 		return
 	}
 
@@ -745,6 +943,63 @@ func SyncPending(sink events.Sink) {
 			m.UID, m.SessionID, m.Role, nullIfEmpty(m.Content), nullIfEmpty(m.ToolCalls),
 			nullIfEmpty(m.CallID), nullIfEmpty(m.Reasoning), nullIfEmpty(m.OutItems), m.Created)
 	}
+	for _, t := range threads {
+		tx.Exec("INSERT INTO work_threads (thread_id, todo_version, rev, created_at, updated_at) "+
+			"VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE "+
+			"todo_version=IF(VALUES(rev) > rev, VALUES(todo_version), todo_version), "+
+			"updated_at=IF(VALUES(rev) > rev, VALUES(updated_at), updated_at), "+
+			"rev=GREATEST(rev, VALUES(rev))",
+			t.ThreadID, t.TodoVersion, t.Rev, t.Created, t.Updated)
+	}
+	for _, w := range sessionWork {
+		var pinned any
+		if w.PinnedSummaryVersion.Valid {
+			pinned = w.PinnedSummaryVersion.Int64
+		}
+		tx.Exec("INSERT INTO session_work (session_id, thread_id, pinned_summary_version, pinned_at, rev) "+
+			"VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE "+
+			"thread_id=IF(VALUES(rev) > rev, VALUES(thread_id), thread_id), "+
+			"pinned_summary_version=IF(VALUES(rev) > rev, VALUES(pinned_summary_version), pinned_summary_version), "+
+			"pinned_at=IF(VALUES(rev) > rev, VALUES(pinned_at), pinned_at), "+
+			"rev=GREATEST(rev, VALUES(rev))",
+			w.SessionID, w.ThreadID, pinned, nullIfEmpty(w.PinnedAt), w.Rev)
+	}
+	for _, td := range todos {
+		tx.Exec("INSERT INTO todo_items (uid, thread_id, number, content, status, position, "+
+			"created_at, updated_at, completed_at, deleted_at, rev) "+
+			"VALUES (?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "+
+			"thread_id=IF(VALUES(rev) > rev, VALUES(thread_id), thread_id), "+
+			"number=IF(VALUES(rev) > rev, VALUES(number), number), "+
+			"content=IF(VALUES(rev) > rev, VALUES(content), content), "+
+			"status=IF(VALUES(rev) > rev, VALUES(status), status), "+
+			"position=IF(VALUES(rev) > rev, VALUES(position), position), "+
+			"updated_at=IF(VALUES(rev) > rev, VALUES(updated_at), updated_at), "+
+			"completed_at=IF(VALUES(rev) > rev, VALUES(completed_at), completed_at), "+
+			"deleted_at=IF(VALUES(rev) > rev, VALUES(deleted_at), deleted_at), "+
+			"rev=GREATEST(rev, VALUES(rev))",
+			td.UID, td.ThreadID, td.Number, td.Content, td.Status, td.Position,
+			td.Created, td.Updated, nullIfEmpty(td.CompletedAt), nullIfEmpty(td.DeletedAt), td.Rev)
+	}
+	for _, sm := range summaries {
+		tx.Exec("INSERT INTO summary_versions (uid, thread_id, version, content, source, session_id, created_at) "+
+			"VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE uid=VALUES(uid)",
+			sm.UID, sm.ThreadID, sm.Version, sm.Content, sm.Source, sm.SessionID, sm.Created)
+	}
+	for _, h := range handoffs {
+		tx.Exec("INSERT INTO thread_handoffs (uid, thread_id, session_id, applied, "+
+			"applied_session, applied_at, reason, rev, created_at, updated_at) "+
+			"VALUES (?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "+
+			"thread_id=IF(VALUES(rev) > rev, VALUES(thread_id), thread_id), "+
+			"session_id=IF(VALUES(rev) > rev, VALUES(session_id), session_id), "+
+			"applied=IF(VALUES(rev) > rev, VALUES(applied), applied), "+
+			"applied_session=IF(VALUES(rev) > rev, VALUES(applied_session), applied_session), "+
+			"applied_at=IF(VALUES(rev) > rev, VALUES(applied_at), applied_at), "+
+			"reason=IF(VALUES(rev) > rev, VALUES(reason), reason), "+
+			"updated_at=IF(VALUES(rev) > rev, VALUES(updated_at), updated_at), "+
+			"rev=GREATEST(rev, VALUES(rev))",
+			h.UID, h.ThreadID, h.SessionID, h.Applied, h.AppliedSession,
+			nullIfEmpty(h.AppliedAt), h.Reason, h.Rev, h.Created, h.Updated)
+	}
 	if err := tx.Commit(); err != nil {
 		events.Warning(sink, "同步到在线 MySQL 失败（数据已安全保存于本地 SQLite）： "+err.Error(), "mysql_sync_failed")
 		return
@@ -754,6 +1009,21 @@ func SyncPending(sink events.Sink) {
 	}
 	for _, m := range messages {
 		sqliteDB.Exec("UPDATE chat_messages SET synced=1 WHERE id=?", m.ID)
+	}
+	for _, t := range threads {
+		sqliteDB.Exec("UPDATE work_threads SET synced=1 WHERE thread_id=? AND rev=?", t.ThreadID, t.Rev)
+	}
+	for _, w := range sessionWork {
+		sqliteDB.Exec("UPDATE session_work SET synced=1 WHERE session_id=? AND rev=?", w.SessionID, w.Rev)
+	}
+	for _, td := range todos {
+		sqliteDB.Exec("UPDATE todo_items SET synced=1 WHERE uid=? AND rev=?", td.UID, td.Rev)
+	}
+	for _, sm := range summaries {
+		sqliteDB.Exec("UPDATE summary_versions SET synced=1 WHERE uid=?", sm.UID)
+	}
+	for _, h := range handoffs {
+		sqliteDB.Exec("UPDATE thread_handoffs SET synced=1 WHERE uid=? AND rev=?", h.UID, h.Rev)
 	}
 }
 

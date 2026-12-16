@@ -138,8 +138,8 @@ func TestSafeSID(t *testing.T) {
 
 func TestFmtDur(t *testing.T) {
 	cases := map[float64]string{
-		0.4:  "0.4s",
-		59.9: "59.9s",
+		0.4:   "0.4s",
+		59.9:  "59.9s",
 		183.2: "3m03s",
 		3600:  "1h00m",
 	}

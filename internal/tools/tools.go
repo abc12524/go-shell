@@ -32,48 +32,47 @@ func ToolsSchema() []map[string]any {
 		}},
 		{"type": "function", "function": map[string]any{
 			"name": "ask_user",
-			"description": "需要用户拍板或补充信息时调用：可一次提出多个问题，选项可挂分支追问，返回用户的选择。" +
-				"单个问题用 question + options；多个问题用 questions 数组（按顺序提问）；" +
-				"选项里的 next 是该选项被选中后继续追问的问题数组。",
+			"description": "需要用户决定或补充信息时调用，返回用户的选择。" +
+				"单问题用 question+options，多问题用 questions 数组；选项的 next 可挂分支追问。",
 			"parameters": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"questions": map[string]any{
 						"type":        "array",
-						"description": "问题数组，按顺序提问（1~12 个），每项 {question, header?, options, default?}；与 question/options 二选一",
+						"description": "问题数组（1~12 项，按顺序提问），与 question/options 二选一",
 						"items": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
-								"question": map[string]any{"type": "string", "description": "要问用户的问题"},
-								"header":   map[string]any{"type": "string", "description": "可选短标签，用于在结果里标识该问题"},
+								"question": map[string]any{"type": "string", "description": "问题文本"},
+								"header":   map[string]any{"type": "string", "description": "可选短标签"},
 								"options":  askOptionsSchema(),
-								"default":  map[string]any{"type": "integer", "description": "默认项序号（回车采用，可选）"},
+								"default":  map[string]any{"type": "integer", "description": "默认项序号"},
 							},
 							"required": []any{"options"},
 						},
 					},
 					"question": map[string]any{"type": "string", "description": "单个问题的问题文本（与 options 搭配使用）"},
 					"options":  askOptionsSchema(),
-					"default":  map[string]any{"type": "integer", "description": "单个问题的默认项序号（回车采用，可选）"},
+					"default":  map[string]any{"type": "integer", "description": "单问题默认项序号"},
 					"answers": map[string]any{
 						"type":        "array",
-						"description": "直接给出答案：按实际提问顺序排列的回复数组（序号 / 选项原文 / 自定义文本）；分支未触发时跳过对应答案",
+						"description": "直接答案数组（按提问顺序填序号/选项原文/自定义文本；分支未触发则跳过）",
 						"items":       map[string]any{"type": "string"},
 					},
-					"answer": map[string]any{"type": "string", "description": "单问题的直接答案（序号 / 选项原文 / 自定义文本）"},
+					"answer": map[string]any{"type": "string", "description": "单问题直接答案（序号/选项原文/自定义文本）"},
 				},
 				"required": []any{},
 			},
 		}},
 		{"type": "function", "function": map[string]any{
 			"name":        "execute_system_command",
-			"description": "执行系统命令（支持 Windows PowerShell/CMD 和 Linux/macOS bash）。注意：命令需要是当前操作系统支持的格式。",
+			"description": "执行系统命令（Linux/macOS bash 或 Windows PowerShell/CMD，按当前系统语法）。",
 			"parameters": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"command": map[string]any{
 						"type":        "string",
-						"description": "要执行的系统命令，例如：'ls -la' (Linux/macOS) 或 'dir' (Windows)",
+						"description": "要执行的命令，如 'ls -la' / 'dir'",
 					},
 				},
 				"required": []any{"command"},
@@ -81,42 +80,92 @@ func ToolsSchema() []map[string]any {
 		}},
 		{"type": "function", "function": map[string]any{
 			"name":        "skill",
-			"description": "skill 合集（由 skill/ 目录脚本自动注册）。all=true 列出所有 skill 及说明；skill='名称' 查看用法；skill='名称' 并传 arguments={参数} 执行。",
+			"description": "技能入口（skill/ 目录自动注册）：all=true 列出全部；仅传 skill 查看用法；skill+arguments 执行。",
 			"parameters": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"all":       map[string]any{"type": "boolean", "description": "设为 true 时列出所有已注册 skill 及说明"},
-					"skill":     map[string]any{"type": "string", "description": "要查询或执行的 skill 名称；完整列表见会话中的 skill 上下文或用 all=true 获取"},
-					"arguments": map[string]any{"type": "object", "description": `执行参数对象（如 {"action": "search", "query": "..."}）；不传则返回该 skill 用法`},
+					"all":       map[string]any{"type": "boolean", "description": "true 时列出全部 skill"},
+					"skill":     map[string]any{"type": "string", "description": "skill 名称（列表见会话上下文或 all=true）"},
+					"arguments": map[string]any{"type": "object", "description": "执行参数对象；不传则返回用法"},
 				},
 				"required": []any{},
 			},
 		}},
 		{"type": "function", "function": map[string]any{
 			"name":        "skill_hub",
-			"description": "从远程技能仓库（GitHub / Gitea）查看 / 下载 / 卸载 skill。action='list' 列出远程可装技能（含平台/依赖）；action='install' 并传 name 下载安装到本地 skill/；action='remove' 并传 name 卸载。下载即信任其代码（会在进程内执行）。",
+			"description": "远程技能仓库（GitHub/Gitea）：list 列出可装技能；install/remove 按 name 安装/卸载。安装即信任并在进程内执行其代码。",
 			"parameters": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action": map[string]any{"type": "string", "description": "操作：list（默认，列出远程技能）/ install（安装）/ remove（卸载）"},
-					"name":   map[string]any{"type": "string", "description": "技能名，action=install/remove 时必填"},
+					"action": map[string]any{"type": "string", "description": "操作，默认 list"},
+					"name":   map[string]any{"type": "string", "description": "技能名（install/remove 必填）"},
 				},
 				"required": []any{},
 			},
 		}},
 		{"type": "function", "function": map[string]any{
 			"name": "compress_context",
-			"description": "上下文压缩（交接文档）。上下文过长、或当前工作要留给后续继续时调用：" +
-				"把已完成的工作、关键结论与文件路径、待办与下一步、注意事项整理成一份交接文档提交。" +
-				"文档保存为本地库中的 insert_user 记录并包在 <history> 内；" +
-				"下一轮对话（无论用户是否加 -n）会自动开启新会话，并注入该 <history> 继续工作。content 与 path 至少提供一个。",
+			"description": "上下文压缩（交接文档）：上下文过长或把工作交给后续时调用。" +
+				"提交背景、结论、文件路径与注意事项，保存摘要新版本并请求压缩当前上下文；" +
+				"下一轮（无论是否 -n）自动新开会话并注入 <history>。" +
+				"待办留在 todo，不要复制进摘要；content 与 path 至少提供一个。",
 			"parameters": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"content": map[string]any{"type": "string", "description": "交接文档正文（Markdown 即可）：目标、已完成、关键结论/文件路径、待办、注意事项"},
-					"path":    map[string]any{"type": "string", "description": "可选：本地文本文件路径，读取其内容一并写入交接文档"},
+					"content": map[string]any{"type": "string", "description": "摘要正文（Markdown）：背景、已完成工作、关键结论/路径、注意事项"},
+					"path":    map[string]any{"type": "string", "description": "可选：本地文本文件，内容一并写入摘要"},
 				},
 				"required": []any{},
+			},
+		}},
+		{"type": "function", "function": map[string]any{
+			"name": "work_state",
+			"description": "工作状态：todo 是线程待办（未完成项跨会话继承），摘要记录已完成工作与背景。" +
+				"action：todo_list 查看；todo_add 增待办；todo_update 改内容/状态（需 base_version）；" +
+				"summary_get 查看摘要/版本（可分页）；summary_edit 局部替换或追加生成新版本" +
+				"（需 base_version；不传 old_text 则追加 new_text）。" +
+				"改摘要不压缩上下文，需要交接压缩用 compress_context。" +
+				"<todo version=N> 是当时快照，以版本号最大的最新块为准。",
+			"parameters": map[string]any{
+				"type":     "object",
+				"required": []any{"action"},
+				"properties": map[string]any{
+					"action": map[string]any{
+						"type":        "string",
+						"enum":        []any{"todo_list", "todo_add", "todo_update", "summary_get", "summary_edit"},
+						"description": "要执行的动作",
+					},
+					"base_version": map[string]any{
+						"type":        "integer",
+						"description": "期望版本（修改时必填）；summary_get 时为要查看的版本",
+					},
+					"items": map[string]any{
+						"type":        "array",
+						"description": "todo_add: [{content}]；todo_update: [{id, content?, status?}]",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"id":      map[string]any{"type": "string", "description": "短编号（如 3/#3）"},
+								"content": map[string]any{"type": "string", "description": "待办内容"},
+								"status": map[string]any{
+									"type":        "string",
+									"enum":        []any{"pending", "in_progress", "done", "cancelled"},
+									"description": "待办状态",
+								},
+							},
+						},
+					},
+					"id": map[string]any{"type": "string", "description": "单个 todo 短编号（如 3/#3）"},
+					"status": map[string]any{
+						"type":        "string",
+						"enum":        []any{"pending", "in_progress", "done", "cancelled"},
+						"description": "todo 状态",
+					},
+					"old_text":  map[string]any{"type": "string", "description": "summary_edit 要替换的旧片段（须唯一匹配）"},
+					"new_text":  map[string]any{"type": "string", "description": "替换后的文本；无 old_text 时追加到末尾"},
+					"offset":    map[string]any{"type": "integer", "description": "summary_get 起始偏移（字符）"},
+					"max_chars": map[string]any{"type": "integer", "description": "单页最大字符数"},
+				},
 			},
 		}},
 	}
@@ -132,7 +181,7 @@ func ToolsSchema() []map[string]any {
 func askOptionsSchema() map[string]any {
 	return map[string]any{
 		"type":        "array",
-		"description": "选项数组，1~20 项；元素可以是字符串或 {label, value?, description?, next?}",
+		"description": "选项数组（1~20 项）；元素为字符串或 {label, value?, description?, next?}",
 		"items": map[string]any{
 			"anyOf": []any{
 				map[string]any{"type": "string"},
@@ -140,9 +189,13 @@ func askOptionsSchema() map[string]any {
 					"type": "object",
 					"properties": map[string]any{
 						"label":       map[string]any{"type": "string", "description": "显示文本"},
-						"value":       map[string]any{"type": "string", "description": "可选：选项值（与 label 不同时返回）"},
-						"description": map[string]any{"type": "string", "description": "可选：补充说明"},
-						"next":        map[string]any{"type": "array", "description": "分支追问：该选项被选中后继续问的问题数组（结构同 questions 元素，最多 4 层）", "items": map[string]any{"type": "object"}},
+						"value":       map[string]any{"type": "string", "description": "返回值（与 label 不同时）"},
+						"description": map[string]any{"type": "string", "description": "补充说明"},
+						"next": map[string]any{
+							"type":        "array",
+							"description": "选中后追问的问题数组（同 questions 元素，最多 4 层）",
+							"items":       map[string]any{"type": "object"},
+						},
 					},
 					"required": []any{"label"},
 				},
@@ -422,7 +475,9 @@ func runTool(ctx context.Context, sink events.Sink, name string, args map[string
 	case "ask_user":
 		return AskUser(args)
 	case "compress_context":
-		return CompressContext(stringOf(args["content"]), stringOf(args["path"]), SessionIDFromContext(ctx))
+		return CompressContextWithSink(sink, stringOf(args["content"]), stringOf(args["path"]), SessionIDFromContext(ctx))
+	case "work_state":
+		return WorkStateWithSink(sink, args, SessionIDFromContext(ctx))
 	case "execute_system_command":
 		return ExecuteSystemCommand(stringOf(args["command"]))
 	case "skill":

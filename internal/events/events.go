@@ -73,6 +73,35 @@ func Handoff(s Sink, chars int) {
 	emit(s, "handoff", map[string]any{"chars": chars})
 }
 
+// TodoChanged todo 变更语义事件：只带元数据（线程、版本、计数、变化项编号）。
+func TodoChanged(s Sink, threadID string, version int, counts map[string]int, changed []int) {
+	if changed == nil {
+		changed = []int{}
+	}
+	if counts == nil {
+		counts = map[string]int{}
+	}
+	emit(s, "todo_changed", map[string]any{
+		"thread_id": threadID,
+		"thread":    threadID,
+		"version":   version,
+		"counts":    counts,
+		"changed":   changed,
+	})
+}
+
+// SummaryChanged 摘要变更语义事件：只带元数据，不推送摘要全文。
+func SummaryChanged(s Sink, threadID string, version int, source string, length int) {
+	emit(s, "summary_changed", map[string]any{
+		"thread_id": threadID,
+		"thread":    threadID,
+		"version":   version,
+		"source":    source,
+		"length":    length,
+		"chars":     length,
+	})
+}
+
 // Interject 一条插话已经写进上下文（客户端据此把这句并入本轮，不再另起一轮）
 func Interject(s Sink, id, text, turnID string) {
 	emit(s, "interject", map[string]any{"id": id, "text": text, "turn_id": turnID})
@@ -859,6 +888,8 @@ func (t *Terminal) Emit(evt map[string]any) {
 	case "handoff":
 		chars, _ := evt["chars"].(float64)
 		fmt.Println("  " + sty(stOk, "▸ 已载入交接文档") + sty(stMuted, fmt.Sprintf("（%d 字符，已新开会话继续）", int(chars))))
+	case "todo_changed", "summary_changed":
+		// 终端静默：仅作为语义事件供服务端/客户端透传
 	case "config":
 		keys, _ := evt["keys"].([]any)
 		names := make([]string, 0, len(keys))

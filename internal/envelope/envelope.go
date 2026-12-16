@@ -20,9 +20,19 @@ func Ok(result map[string]any) string {
 
 // Error 构造失败信封 JSON 字符串
 func Error(message string, code string) string {
+	return ErrorWith(message, code, nil)
+}
+
+// ErrorWith 构造带附加字段的失败信封（如 current_version / matches / limit / length）。
+func ErrorWith(message string, code string, extra map[string]any) string {
 	payload := map[string]any{"status": "error", "error": message}
 	if code != "" {
 		payload["code"] = code
+	}
+	for k, v := range extra {
+		if v != nil {
+			payload[k] = v
+		}
 	}
 	b, _ := json.Marshal(payload)
 	return string(b)

@@ -55,7 +55,7 @@ Windows 同为 `%USERPROFILE%\.config\go-shell`。配置模板 `//go:embed` 在�
   compress_context（可选 web_search）
 - 上下文水位：按 `CONTEXT_WINDOW_TOKENS` 显示占用；达到 `CONTEXT_COMPACT_THRESHOLD`
   时注入压缩提醒，模型可用 `compress_context` 提交交接文档，下轮自动新会话并注入 `<history>`
-- LLM 额外请求头：`LLM_EXTRA_HEADERS=k=v,k2=v2`，值里的 `{session}` 替换为当前会话 id
+- LLM 额外请求头：`LLM_EXTRA_HEADERS=k=v,k2=v2`，值里的 `{session}` 替换为会话 id 的哈希令牌
 - 命令输出修剪：`execute_system_command` 的输出先经 rtk-web 压缩再回模型（`OUTPUT_TRIM_*`；
   服务不可达、超时、返回异常时静默回退原文，不影响退出码）。请求带 `max_chars`
   （`OUTPUT_TRIM_MAX_CHARS`，默认 6000），服务端按预算裁：首行 / 报错行 / 尾段优先，
@@ -105,6 +105,13 @@ LLM_EXTRA_HEADERS=      # 额外请求头，如 x-trace-tag=team-a,x-session={se
 CONTEXT_WINDOW_TOKENS=1000000  # 模型上下文窗口大小
 CONTEXT_COMPACT_THRESHOLD=0.30 # 达到该比例注入压缩提醒；0=关闭
 CONTEXT_COMPACT_REPEAT_STEP=0.10 # 未压缩时再涨这么多才重复提醒
+CONTEXT_AUTO_COMPRESS=true      # 硬水位自动压缩开关
+CONTEXT_HARD_PERCENT=0.50       # 硬水位比例（0..1）
+CONTEXT_KEEP_MESSAGES=8         # 压缩后保留的最近消息单元数
+CONTEXT_KEEP_TOOL_CHARS=4000    # 保留的最近工具结果单条字符上限
+TODO_INJECT_MAX_ITEMS=20        # todo 注入块最多条目数
+TODO_INJECT_MAX_CHARS=2000      # todo 注入块字符预算
+SUMMARY_PAGE_CHARS=4000         # 摘要分页默认每页字符数
 
 OUTPUT_TRIM_ENABLED=true   # 命令输出是否经修剪服务压缩
 OUTPUT_TRIM_HOST=          # 修剪服务地址（留空则跳过）；如 192.168.30.181
@@ -165,7 +172,7 @@ go-shell -h 192.168.30.181:8018 "…"  # 不配别名，直接写地址（沿用
 | `GET /interject/status` | `{access_required, grace, turn_id}`，判断能否插话 |
 
 `/chat/stream` 事件：`start/done/error/content/reasoning/tool_call/tool_result/usage/
-question/db/session/memory/tool_round/continuing/warning/search/log/turn/interject`，
+question/db/session/memory/tool_round/continuing/warning/search/log/turn/interject/todo_changed/summary_changed`，
 `: heartbeat` 为保活注释。`turn` 给出本轮 id，插话时用它指定目标轮次。
 
 ## 中途插话
