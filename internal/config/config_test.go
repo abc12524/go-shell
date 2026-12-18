@@ -130,3 +130,12 @@ func TestSetConfigLine(t *testing.T) {
 		t.Fatalf("回填结果不符：\n得到 %q\n期望 %q", got, want)
 	}
 }
+
+func TestInferProviderCommandCode(t *testing.T) {
+	if got := InferProvider("https://api.commandcode.ai/provider/v1"); got != "commandcode" {
+		t.Fatalf("commandcode base_url: got %q", got)
+	}
+	if got := InferProvider("https://opencode.ai/zen/go/v1"); got != "opencode-go" {
+		t.Fatalf("opencode go base_url: got %q", got)
+	}
+}

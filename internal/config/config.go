@@ -46,7 +46,7 @@ var (
 	BaseURL  string
 	Model    string
 	APIType  string // responses | chat
-	Provider string // deepseek | opencode-go
+	Provider string // deepseek | opencode-go | commandcode
 	// SessionHeader 会话标识请求头（如 x-opencode-session）：发送的是会话 id 的哈希令牌。
 	SessionHeader string
 	UserAgent     string
@@ -566,6 +566,9 @@ func InferProvider(baseURL string) string {
 	if strings.Contains(u, "opencode.ai") && strings.Contains(u, "/go") {
 		return "opencode-go"
 	}
+	if strings.Contains(u, "commandcode.ai") {
+		return "commandcode"
+	}
 	return "deepseek"
 }
 
@@ -646,6 +649,9 @@ func Load() {
 	}
 
 	Provider = strings.ToLower(str(envMap, "LLM_PROVIDER", ""))
+	if Provider == "command-code" {
+		Provider = "commandcode"
+	}
 	if Provider == "" {
 		Provider = InferProvider(BaseURL)
 	}
@@ -656,6 +662,9 @@ func Load() {
 	case "":
 		if strings.HasPrefix(Provider, "opencode") {
 			sessionHeader = "x-opencode-session"
+		} else if Provider == "commandcode" {
+			// Command Code Provider API 要求每个会话稳定携带，缺失会 400 session_id_required
+			sessionHeader = "CommandCode-Session-Id"
 		}
 	}
 	SessionHeader = sessionHeader
