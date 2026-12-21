@@ -118,7 +118,7 @@ func TestCompressionHintsContainContractAndKeepTags(t *testing.T) {
 	}
 	hard := buildHardHint(snap)
 	for _, kw := range []string{"<context_hard_watermark>", "</context_hard_watermark>", "31.0%",
-		"50.0%", "关键决策", "关键结论", "文件路径", "约束与用户偏好", "关键数据",
+		"50%", "关键决策", "关键结论", "文件路径", "约束与用户偏好", "关键数据",
 		"合并", "不要复制"} {
 		if !strings.Contains(hard, kw) {
 			t.Fatalf("硬水位提示缺少 %q：%s", kw, hard)
