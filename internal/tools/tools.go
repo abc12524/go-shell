@@ -106,13 +106,16 @@ func ToolsSchema() []map[string]any {
 		{"type": "function", "function": map[string]any{
 			"name": "compress_context",
 			"description": "上下文压缩（交接文档）：上下文过长或把工作交给后续时调用。" +
-				"提交背景、结论、文件路径与注意事项，保存摘要新版本并请求压缩当前上下文；" +
+				"摘要需包含已完成工作与关键决策、关键结论/文件路径/约束与用户偏好、" +
+				"未完成或下一步（只指向最新 <todo version=N>，不要复制待办正文）、" +
+				"关键数据/示例/引用；若已有旧 <history> 摘要，应合并仍为真的事实，不要丢弃。" +
+				"保存摘要新版本并请求压缩当前上下文；" +
 				"下一轮（无论是否 -n）自动新开会话并注入 <history>。" +
 				"待办留在 todo，不要复制进摘要；content 与 path 至少提供一个。",
 			"parameters": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"content": map[string]any{"type": "string", "description": "摘要正文（Markdown）：背景、已完成工作、关键结论/路径、注意事项"},
+					"content": map[string]any{"type": "string", "description": "摘要正文（Markdown）：背景、已完成工作与关键决策、关键结论/文件路径/约束与用户偏好、未完成或下一步（只指向最新 <todo version=N>，不要复制待办正文）、关键数据/示例/引用；已有旧 <history> 摘要时合并仍为真的事实"},
 					"path":    map[string]any{"type": "string", "description": "可选：本地文本文件，内容一并写入摘要"},
 				},
 				"required": []any{},

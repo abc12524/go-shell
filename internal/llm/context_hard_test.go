@@ -15,6 +15,8 @@ func withContextConfig(t *testing.T) {
 		config.ContextWindowTokens, config.ContextCompactThreshold, config.ContextCompactRepeatStep,
 		config.ContextAutoCompress, config.ContextHardPercent,
 		config.ContextKeepMessages, config.ContextKeepToolChars,
+		config.ContextKeepToolTailChars, config.ContextPruneToolOnHard,
+		config.ContextLocalCompressMaxRetries,
 	}
 	t.Cleanup(func() {
 		config.ContextWindowTokens = old[0].(int)
@@ -24,6 +26,9 @@ func withContextConfig(t *testing.T) {
 		config.ContextHardPercent = old[4].(float64)
 		config.ContextKeepMessages = old[5].(int)
 		config.ContextKeepToolChars = old[6].(int)
+		config.ContextKeepToolTailChars = old[7].(int)
+		config.ContextPruneToolOnHard = old[8].(bool)
+		config.ContextLocalCompressMaxRetries = old[9].(int)
 	})
 	config.ContextWindowTokens = 1_000_000
 	config.ContextCompactThreshold = 0.30
@@ -32,6 +37,9 @@ func withContextConfig(t *testing.T) {
 	config.ContextHardPercent = 0.50
 	config.ContextKeepMessages = 8
 	config.ContextKeepToolChars = 4000
+	config.ContextKeepToolTailChars = 800
+	config.ContextPruneToolOnHard = true
+	config.ContextLocalCompressMaxRetries = 1
 }
 
 func TestSnapshotForContextAndHardDue(t *testing.T) {

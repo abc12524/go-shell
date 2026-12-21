@@ -953,7 +953,8 @@ func persist(sessionID, ovSessionID string, msgs []map[string]any) {
 const compressMaxChars = 60000
 
 type hardState struct {
-	Reminded bool
+	Reminded           bool
+	LocalCompressCount int
 }
 
 func buildTodoAttachMessage(sessionID string) map[string]any {
@@ -1014,6 +1015,7 @@ func compressMessages(sink events.Sink, messages []map[string]any, summaryText, 
 		}
 	}
 	beforeCount := len(messages)
+	beforeTokens := estimateMessagesTokens(messages)
 	beforeSnap := snap
 	if beforeSnap == nil {
 		s := snapshotForContext(messages, nil, nil)
@@ -1034,6 +1036,11 @@ func compressMessages(sink events.Sink, messages []map[string]any, summaryText, 
 		messages, _ = attachTodoBlock(messages, sessionID, ovSessionID, todoMsg)
 	}
 	afterSnap := snapshotForContext(messages, nil, nil)
+	afterTokens := estimateMessagesTokens(messages)
+	if afterTokens >= beforeTokens {
+		events.Warning(sink, fmt.Sprintf("压缩后上下文未变小（估算 %d → %d tokens），仍按当前摘要生效",
+			beforeTokens, afterTokens), "context_compress_not_smaller")
+	}
 	_ = uidVal
 
 	if reason == "manual" {
@@ -1063,7 +1070,7 @@ func injectHardReminder(sink events.Sink, messages []map[string]any, snap Contex
 	return messages
 }
 
-// maybeAutoCompress 硬水位检查点处理，返回 updated messages 与 "compressed" / "reminded" / ""。
+// maybeAutoCompress 硬水位检查点处理，返回 updated messages 与 "compressed" / "reminded" / "pruned" / ""。
 func maybeAutoCompress(sink events.Sink, messages []map[string]any, usage *Usage, sessionID, ovSessionID string,
 	newHistory *[]map[string]any, extraMessages []map[string]any, state *hardState, allowRemind bool) ([]map[string]any, string) {
 	snap := snapshotForContext(messages, usage, extraMessages)
@@ -1073,10 +1080,25 @@ func maybeAutoCompress(sink events.Sink, messages []map[string]any, usage *Usage
 	if state == nil {
 		state = &hardState{}
 	}
+	if config.ContextPruneToolOnHard {
+		changed := pruneToolResults(messages, config.ContextKeepToolChars, nil)
+		if changed > 0 {
+			events.Warning(sink, fmt.Sprintf("硬水位先裁剪了 %d 条超长工具结果", changed), "context_pruned")
+			est := snapshotForContext(messages, nil, nil)
+			if !hardDue(est) {
+				return messages, "pruned"
+			}
+		}
+	}
 	if !state.Reminded && allowRemind {
 		messages = injectHardReminder(sink, messages, snap, sessionID, ovSessionID, newHistory)
 		state.Reminded = true
 		return messages, "reminded"
+	}
+	limit := config.ContextLocalCompressMaxRetries
+	if limit > 0 && state.LocalCompressCount >= limit {
+		events.Warning(sink, fmt.Sprintf("本地兜底压缩已达上限（%d 次），跳过", limit), "context_auto_compress_capped")
+		return messages, ""
 	}
 	summary := buildLocalSummary(messages, &snap)
 	if strings.TrimSpace(summary) == "" {
@@ -1085,6 +1107,7 @@ func maybeAutoCompress(sink events.Sink, messages []map[string]any, usage *Usage
 	messages = compressMessages(sink, messages, summary, "auto", &snap, sessionID, ovSessionID,
 		newHistory, "local", true)
 	state.Reminded = false
+	state.LocalCompressCount++
 	return messages, "compressed"
 }
 
@@ -1224,7 +1247,7 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 			&noToolHistory, nil, hardState, false)
 		if action == "compressed" {
 			messages = updatedSource
-		} else {
+		} else if action != "pruned" {
 			messages = maybeContextHint(sink, messages, usage, sessionID, ovSessionID, &noToolHistory, nil)
 		}
 		return content, reasoning, total, assistantMsg, nil, noToolHistory, nil
@@ -1280,6 +1303,7 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 				sessionID, ovSessionID, &newHistoryMsgs, "manual", false)
 			compressed = true
 			hardState.Reminded = false
+			hardState.LocalCompressCount = 0
 		} else {
 			// todo 状态若在本轮工具调用中变化，下一次模型请求前追加一个新的独立块
 			var todoNew map[string]any
@@ -1297,7 +1321,7 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 			// 替换后旧 usage 已不再代表新上下文，重置基线，等下一次响应重新计算
 			usage = nil
 			messages, _ = attachTodoBlock(messages, sessionID, ovSessionID, nil)
-		} else if hardAction != "reminded" {
+		} else if hardAction != "reminded" && hardAction != "pruned" {
 			messages = maybeContextHint(sink, messages, usage, sessionID, ovSessionID,
 				&newHistoryMsgs, stepExtra)
 		}
@@ -1388,7 +1412,7 @@ func ChatCompletionWithTools(ctx context.Context, messages []map[string]any, sin
 	persist(sessionID, ovSessionID, []map[string]any{assistantMsg})
 	messages, action := maybeAutoCompress(sink, messages, usage, sessionID, ovSessionID,
 		&newHistoryMsgs, nil, hardState, false)
-	if action != "compressed" {
+	if action != "compressed" && action != "pruned" {
 		messages = maybeContextHint(sink, messages, usage, sessionID, ovSessionID,
 			&newHistoryMsgs, nil)
 	}

@@ -560,7 +560,7 @@ func RunTurn(ctx context.Context, opts *Options, sink events.Sink) (string, erro
 	if pinnedContent != "" && !hasStoredHistory {
 		messages = append(messages, map[string]any{
 			"role":    db.InsertUserRole,
-			"content": db.HandoffOpen + "\n" + strings.TrimSpace(pinnedContent) + "\n" + db.HandoffClose,
+			"content": llm.FormatHistoryMessage(pinnedContent),
 		})
 	}
 	messages = append(messages, stored...)

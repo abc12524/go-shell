@@ -83,9 +83,12 @@ var (
 	// 已提醒过仍触发则回退确定性本地摘要/截断兜底。
 	ContextAutoCompress bool
 	ContextHardPercent  float64
-	// 压缩重建时保留的最近消息单元数与单条工具结果字符上限。
-	ContextKeepMessages  int
-	ContextKeepToolChars int
+	// 压缩重建时保留的最近消息单元数与单条工具结果字符上限（保头保尾）。
+	ContextKeepMessages            int
+	ContextKeepToolChars           int
+	ContextKeepToolTailChars       int
+	ContextPruneToolOnHard         bool
+	ContextLocalCompressMaxRetries int
 	// Todo 注入预算（只影响注入块，不影响正式存储）。
 	TodoInjectMaxItems int
 	TodoInjectMaxChars int
@@ -710,6 +713,15 @@ func Load() {
 	ContextKeepToolChars = integer(envMap, "CONTEXT_KEEP_TOOL_CHARS", 4000)
 	if ContextKeepToolChars < 200 {
 		ContextKeepToolChars = 4000
+	}
+	ContextKeepToolTailChars = integer(envMap, "CONTEXT_KEEP_TOOL_TAIL_CHARS", 800)
+	if ContextKeepToolTailChars < 0 {
+		ContextKeepToolTailChars = 800
+	}
+	ContextPruneToolOnHard = boolean(envMap, "CONTEXT_PRUNE_TOOL_ON_HARD", true)
+	ContextLocalCompressMaxRetries = integer(envMap, "CONTEXT_LOCAL_COMPRESS_MAX_RETRIES", 1)
+	if ContextLocalCompressMaxRetries < 0 {
+		ContextLocalCompressMaxRetries = 1
 	}
 	TodoInjectMaxItems = integer(envMap, "TODO_INJECT_MAX_ITEMS", 20)
 	if TodoInjectMaxItems < 1 {

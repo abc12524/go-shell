@@ -122,6 +122,9 @@ CONTEXT_AUTO_COMPRESS=true      # 硬水位自动压缩开关
 CONTEXT_HARD_PERCENT=0.50       # 硬水位比例（0..1）
 CONTEXT_KEEP_MESSAGES=8         # 压缩后保留的最近消息单元数
 CONTEXT_KEEP_TOOL_CHARS=4000    # 保留的最近工具结果单条字符上限
+CONTEXT_KEEP_TOOL_TAIL_CHARS=800 # 截断工具结果时保尾字符数（保住报错/结论）
+CONTEXT_PRUNE_TOOL_ON_HARD=true # 硬水位先确定性裁剪超长工具结果
+CONTEXT_LOCAL_COMPRESS_MAX_RETRIES=1 # 本地兜底压缩最多次数（0=不限制）
 TODO_INJECT_MAX_ITEMS=20        # todo 注入块最多条目数
 TODO_INJECT_MAX_CHARS=2000      # todo 注入块字符预算
 SUMMARY_PAGE_CHARS=4000         # 摘要分页默认每页字符数

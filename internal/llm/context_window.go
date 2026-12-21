@@ -158,8 +158,11 @@ func buildContextHint(snap ContextSnapshot) string {
 	return fmt.Sprintf("<system-reminder>\n<%s>\n"+
 		"上下文已占用模型窗口约 %.1f%%（%s / %s tokens），已达到 %.0f%% 压缩水位。\n"+
 		"请优先调用 compress_context 把当前工作整理成交接文档；"+
-		"写摘要前先核对 todo 是否与当前进度一致，摘要只写背景、结论与注意事项，"+
-		"不要复制待办正文（todo 不随摘要压缩或改写）；"+
+		"写摘要前先核对 todo 是否与当前进度一致，摘要需包含已完成工作与关键决策、"+
+		"关键结论 / 文件路径 / 约束与用户偏好、未完成或下一步（只指向最新 "+
+		"<todo version=N>，不要复制待办正文）、关键数据 / 示例 / 引用；"+
+		"若上下文已有旧 <history> 摘要，应合并仍为真的事实，不要丢弃；"+
+		"摘要只写背景、结论与注意事项，不要复制待办正文（todo 不随摘要压缩或改写）；"+
 		"压缩完成前不要再发起新的探索性工具调用。\n"+
 		"</%s>\n</system-reminder>",
 		contextHintTag, snap.Percent*100, formatTokens(snap.Used), formatTokens(snap.Limit),
@@ -176,9 +179,12 @@ func buildHardHint(snap ContextSnapshot) string {
 		"上下文已占用模型窗口约 %.1f%%（%s / %s tokens），已达到 %.0f%% 硬水位。\n"+
 		"请先核对线程 todo（该取消的标为 cancelled、已完成的标为 done），"+
 		"再立即调用 compress_context 把当前工作整理成交接文档："+
-		"摘要只写背景、已完成事项、关键结论 / 文件路径 / 注意事项，"+
-		"不要复制 todo 待办正文（待办留在 todo 中独立维护），"+
-		"然后继续完成用户任务；压缩完成前不要发起新的探索性工具调用。\n"+
+		"摘要需包含已完成工作与关键决策、关键结论 / 文件路径 / 约束与用户偏好、"+
+		"未完成或下一步（只指向最新 <todo version=N>，不要复制待办正文）、"+
+		"关键数据 / 示例 / 引用；若上下文已有旧 <history> 摘要，应合并仍为真的事实，"+
+		"不要丢弃；摘要只写背景、结论与注意事项，不要复制 todo 待办正文"+
+		"（待办留在 todo 中独立维护），然后继续完成用户任务；"+
+		"压缩完成前不要发起新的探索性工具调用。\n"+
 		"</%s>\n</system-reminder>",
 		hardHintTag, snap.Percent*100, formatTokens(snap.Used), formatTokens(snap.Limit),
 		hard*100, hardHintTag)
@@ -514,9 +520,25 @@ func buildLocalSummaryMax(messages []map[string]any, snap *ContextSnapshot, maxC
 	return clipText(strings.Join(lines, "\n"), maxChars)
 }
 
+const historyPreamble = "以下为系统自动生成的上下文交接摘要（checkpoint），用于释放上下文空间：" +
+	"请把它当作已确立的背景，直接基于它和后续消息继续任务，不要复述或确认本摘要。" +
+	"未完成待办保存在独立的 〈todo version=N〉 块中（以版本号最大的最新块为准），" +
+	"压缩不会改写或合并 todo；本摘要不要复制待办正文，只保留背景、已完成工作、" +
+	"关键决策/结论/文件路径/约束与注意事项、未完成方向与关键数据引用，" +
+	"若已有旧摘要应合并仍为真的事实。"
+
+func formatHistoryMessage(summaryText string) string {
+	return "<history>\n" + historyPreamble + "\n" + strings.TrimSpace(summaryText) + "\n</history>"
+}
+
+// FormatHistoryMessage 生成固定 <history> 框架的摘要消息内容（供 chat 等包复用）。
+func FormatHistoryMessage(summaryText string) string {
+	return formatHistoryMessage(summaryText)
+}
+
 // formatCompressedMessage 生成替换进内存 messages 的压缩摘要消息内容（insert_user，独立 <history> 块）。
 func formatCompressedMessage(summaryText string) string {
-	return "<history>\n" + strings.TrimSpace(summaryText) + "\n</history>"
+	return formatHistoryMessage(summaryText)
 }
 
 type messageUnit []map[string]any
@@ -559,20 +581,80 @@ func messageUnits(messages []map[string]any) []messageUnit {
 }
 
 func truncateToolText(text string, maxChars int) string {
+	return truncateToolTextTail(text, maxChars, config.ContextKeepToolTailChars)
+}
+
+func truncateToolTextTail(text string, maxChars int, tailChars int) string {
 	runes := []rune(text)
 	if len(runes) <= maxChars {
 		return text
 	}
-	marker := fmt.Sprintf("\n…（上下文压缩：工具结果已截断，原 %d 字符）", len(runes))
-	markerLen := utf8.RuneCountInString(marker)
-	keep := maxChars - markerLen
-	if keep < 1 {
-		keep = 1
+	if tailChars < 0 {
+		tailChars = 0
 	}
-	if keep > len(runes) {
-		keep = len(runes)
+	marker := fmt.Sprintf("\n…（上下文压缩：工具结果已截断，原 %d 字符，保留头尾）\n", len(runes))
+	markerRunes := utf8.RuneCountInString(marker)
+	if maxChars <= markerRunes+2 {
+		if maxChars <= 0 {
+			return ""
+		}
+		return string(runes[:maxChars])
 	}
-	return string(runes[:keep]) + marker
+	avail := maxChars - markerRunes
+	tail := tailChars
+	if tail > avail/2 {
+		tail = avail / 2
+	}
+	head := avail - tail
+	if head < 1 {
+		head = 1
+		tail = avail - head
+	}
+	if tail > 0 {
+		return string(runes[:head]) + marker + string(runes[len(runes)-tail:])
+	}
+	return string(runes[:head]) + marker
+}
+
+// pruneToolResults 硬水位前确定性裁剪超长工具结果：只改超长 tool str，跳过 todo/非 str。
+// 返回被改写的工具消息数量；不修改原 map，用新 map 替换列表元素。
+func pruneToolResults(messages []map[string]any, maxChars int, tailChars *int) int {
+	if maxChars <= 0 {
+		maxChars = config.ContextKeepToolChars
+	}
+	tail := config.ContextKeepToolTailChars
+	if tailChars != nil {
+		tail = *tailChars
+	}
+	changed := 0
+	for i, m := range messages {
+		if m == nil {
+			continue
+		}
+		if role, _ := m["role"].(string); role != "tool" {
+			continue
+		}
+		content, ok := m["content"].(string)
+		if !ok || utf8.RuneCountInString(content) <= maxChars {
+			continue
+		}
+		if isTodoToolContent(content) {
+			continue
+		}
+		newContent := truncateToolTextTail(content, maxChars, tail)
+		if newContent == content {
+			continue
+		}
+		newMsg := copyMsg(m)
+		newMsg["content"] = newContent
+		messages[i] = newMsg
+		changed++
+	}
+	return changed
+}
+
+func estimateCompressionGain(before, after []map[string]any) int {
+	return int(estimateMessagesTokens(before) - estimateMessagesTokens(after))
 }
 
 func copyMsg(m map[string]any) map[string]any {
